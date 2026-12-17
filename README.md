@@ -1,6 +1,8 @@
-# 🚀 Rust ONNX Image Upscaler
+# Rust Image Upscaler
 
 A high-performance image upscaling application written in **Rust**, powered by **ONNX Runtime** and **Slint UI**. This app is designed for Windows and utilizes **DirectML** for GPU acceleration across NVIDIA, AMD, and Intel graphics cards.
+
+For the optional CUDA build, see [Kandinsky ImageSR 2.0 on RTX 5090](#kandinsky-imagesr-20-on-rtx-5090).
 
 ![Slint UI](https://img.shields.io/badge/UI-Slint-blue)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange)
@@ -13,7 +15,7 @@ A high-performance image upscaling application written in **Rust**, powered by *
 
 ## ✨ Key Features
 
-- **⚡ High-Performance GPU Acceleration**: Leverages **DirectML** (DirectX 12) for universal GPU support on Windows. No complicated CUDA/cuDNN setup required.
+- **⚡ GPU Acceleration** — Run ONNX models with DirectML or use the optional CUDA build for Kandinsky ImageSR 2.0.
 - **🧩 Intelligent Tiling System**: Automatically splits large images (e.g., Ultra-HD wallpapers) into smaller tiles to prevent GPU Out-of-Memory (OOM) errors. Seamlessly reassembles tiles with zero artifacts.
 - **🚀 Ultra-Fast File Saving**: Custom optimized PNG encoder implementation that significantly reduces CPU time during final image saving, especially for high-resolution 4x outputs.
 - **🖼️ Batch Processing & Drag-n-Drop**: Easily drag and drop multiple images or folders directly onto the app window for sequential processing.
@@ -24,26 +26,37 @@ A high-performance image upscaling application written in **Rust**, powered by *
 
 ## 🛠️ Requirements
 
-- **OS**: Windows 10/11 (with DirectX 12 support).
-- **Models**: `.onnx` model files (e.g., Real-ESRGAN or DAT converted to ONNX).
-- **GPU**: NVIDIA, AMD, or Intel GPU that supports DirectML.
+Both builds run on Windows 10 or 11. Choose a backend based on your GPU and model files.
+
+| Backend | GPU | Model files |
+| --- | --- | --- |
+| ONNX Runtime / DirectML | NVIDIA, AMD or Intel with DirectX 12 and DirectML support | One `.onnx` file per model |
+| Kandinsky / CUDA (optional) | NVIDIA GeForce RTX 5090 | `kandinsky_image_sr_2.0_fp8.safetensors` and `ae.safetensors` |
 
 ---
 
 ## 🚀 Getting Started
 ### 📥 Download
-You can download the latest version from the [Releases Page](https://github.com/kirinonakar/rust_upscaler/releases).
+You can download the latest version from the [Releases Page](https://github.com/kirinonakar/rust_upscaler/releases).<br>
+For Kandinsky support, you must [build the CUDA version from source](#kandinsky-imagesr-20-on-rtx-5090).
 
 ### 1. Model Setup
-Place your `.onnx` upscaling models in the **root directory** of the application. The app will automatically scan for and list them in the model selection menu.
+Place your ONNX files, the Kandinsky checkpoint pair, or both in the `models`
+folder beside the executable. The app scans this folder at startup.
 
-**Note**: 
+To use an existing model collection, choose **Models → Browse...**. The app
+refreshes the list immediately and saves the folder path in `model-folder.json`
+beside the executable. Choose **Default** to return to the original `models`
+folder. Changing folders leaves your files in place.
+
+#### ONNX compatibility and recommended models
+
 - **Floating Point**: When using GPU acceleration (DirectML, CUDA), transformer models such as HAT, DAT, and SwinIR may encounter overflow (NaN errors or black images) in FP16 precision. Please use FP32 for these architectures. DRCT models may be compatible with FP16.
 - **Dynamic Shapes**: Models with static input shapes are not supported. If your ONNX model has a fixed resolution, it must be re-converted to use **Dynamic Axes** to work with various image dimensions and tiling.
 - **Model Conversion**: Use [Python_onnx](https://github.com/kirinonakar/Python_onnx) to convert and optimize models for compatibility with this application.
 - **Tiling**: For HAT-based models, a tile size of 256x256 is recommended to stay within memory limits.
 
-**Recommended models**: 
+**Recommended models**
 (You can download models from [OpenModelDB](https://openmodeldb.info/))
 
 Anime
@@ -64,17 +77,138 @@ Real
 
 ### 2. Processing Images
 1.  Launch the application.
-2.  Select your desired **ONNX Model** from the dropdown.
+2.  Choose an ONNX model or the Kandinsky FP8 checkpoint from the **Model** dropdown. Kandinsky loads `ae.safetensors` automatically.
 3.  Choose the **Output Scale** (e.g., x4).
 4.  **Drag and Drop** your images or folders onto the window or use the file picker.
 5.  Check the progress bar and wait for the "Processing completed!" message.
 6.  **Output**: Upscaled images are saved in the original folder or the selected output folder with `_upscaled` appended to the filename and stored in **PNG** format.
 
 ### 3. Build from source
-For the best performance, always run in **release** mode:
+Run the default ONNX build in release mode with the following command.
 ```bash
 cargo run --release
 ```
+
+To include Kandinsky alongside ONNX, follow the CUDA build instructions below.
+
+---
+
+## Kandinsky ImageSR 2.0 on RTX 5090
+
+The optional `kandinsky` feature adds a CUDA backend to the Windows GUI and
+builds a console program. Both use Rust, LibTorch C++/ATen and native CUDA
+kernels. There is no Python process, Python runtime, ComfyUI server, Triton or
+SageAttention dependency. The original ONNX build remains available with
+`cargo build --release`.
+
+### Build requirements
+
+Tested on Windows x64 with the Rust MSVC toolchain, MSVC 14.44, CUDA Toolkit
+12.8 (`nvcc` on PATH), and CUDA LibTorch 2.14.1+cu130. Use a CUDA-enabled
+LibTorch distribution with its matching headers, import libraries and DLLs.
+The CUDA kernels target `sm_120`. The build script selects MSVC 14.44 unless
+already in a Visual Studio developer shell.
+
+### Build with ComfyUI Portable's LibTorch
+
+If ComfyUI Portable includes a CUDA-enabled PyTorch installation, you can
+reuse its C++ headers, libraries and DLLs without downloading LibTorch
+separately. Open PowerShell in the repository root and adjust the first
+line to match your ComfyUI installation. The portable package uses the
+folder name `python_embeded`.
+
+```powershell
+$comfy = "D:\ComfyUI_windows_portable"
+$env:LIBTORCH = Join-Path $comfy "python_embeded\Lib\site-packages\torch"
+Test-Path "$env:LIBTORCH\include\ATen\ATen.h"
+Test-Path "$env:LIBTORCH\lib\torch_cuda.lib"
+Test-Path "$env:LIBTORCH\lib\torch_cuda.dll"
+```
+
+If all three checks return `True`, run the build in the same window.
+
+```powershell
+.\build-kandinsky.cmd
+```
+
+If a check returns `False`, verify that `LIBTORCH` points to the `torch`
+folder containing both `include` and `lib`. If the CUDA files are missing,
+use the standalone option below.
+
+To reuse the path in future PowerShell sessions, optionally save it for
+your Windows user account.
+
+```powershell
+[Environment]::SetEnvironmentVariable("LIBTORCH", $env:LIBTORCH, "User")
+```
+
+### Build with standalone LibTorch
+
+If you already have a CUDA LibTorch distribution, set its root directory
+and run the same build script from the repository root.
+
+```powershell
+$env:LIBTORCH = "D:\libtorch"
+.\build-kandinsky.cmd
+```
+
+### Model setup
+
+Both build options copy the programs and runtime DLLs into
+`target\Kandinsky-5090`. Keep the DLLs beside the executables. You can run
+the packaged programs without Python, ComfyUI or the `LIBTORCH` variable.
+
+Download both files from Hugging Face and save them together in
+`target\Kandinsky-5090\models` or your selected model folder.
+
+| Download | Size | Save as |
+| --- | ---: | --- |
+| [Kandinsky ImageSR 2.0 FP8](https://huggingface.co/visualbruno/Kandinsky-ImageSR-2.0/resolve/main/kandinsky_image_sr_2.0_fp8.safetensors?download=true) | 4.03 GB | `kandinsky_image_sr_2.0_fp8.safetensors` |
+| [FLUX VAE (BF16, Diffusers format)](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/resolve/main/vae/diffusion_pytorch_model.safetensors?download=true) | 168 MB | `ae.safetensors` |
+
+**Rename the VAE** from `diffusion_pytorch_model.safetensors` to `ae.safetensors`
+so the app can find it.
+
+The selected folder can also contain ComfyUI's `diffusion_models` and `vae`
+subdirectories. Keep the checkpoints unchanged while loading.
+
+### Running
+
+Select the FP8 file in `rust_upscaler.exe` or use the console program.
+
+```powershell
+.\target\Kandinsky-5090\kandinsky.exe input.png output.png 4
+.\target\Kandinsky-5090\kandinsky.exe input.png output.png 2 "D:\My Models"
+```
+
+The CLI uses the GUI's saved folder by default. An optional final folder
+argument takes priority over the CLI environment variable `KANDINSKY_MODELS`.
+Both override the saved folder for that run only.
+
+The CLI accepts 2 or 4. Both use one flow step at creativity 4, a 1024×1024
+output tile, 25% nominal overlap, replicated borders and Hann pixel blending.
+The GUI uses 4× followed by Lanczos resizing for 3×. Megapixel targets use
+2× when that covers the target area and 4× otherwise, followed by resizing.
+Images are converted to 8-bit RGB. A batch shares one GPU model instance.
+
+The fast path dynamically quantizes activations for FP8 scaled matrix
+multiplication, reuses Q/K/V input quantization and uses ATen SDPA. Custom
+CUDA kernels fuse residual updates with adaptive layer normalization and
+RMS normalization with rotary embeddings. The VAE runs in BF16. To retain
+BF16 activations in the transformer too, set `KANDINSKY_BF16=1` before
+launch. This expands the FP8 weights once and uses more VRAM. Unset the
+variable to restore FP8. Floating-point results can differ from ComfyUI.
+
+To run the GPU smoke test, set `KANDINSKY_MODELS`, add `%LIBTORCH%\lib` to
+PATH and use the same MSVC developer shell as for the build.
+
+```text
+cargo test --release --features kandinsky --bin kandinsky -- --include-ignored
+```
+
+Architecture and tiling reference
+[NidAll/ComfyUI-Kandinsky-ImageSR2](https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2/tree/9babb2e).
+
 ---
 
 ## 🔧 Technical Overview

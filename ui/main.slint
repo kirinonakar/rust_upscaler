@@ -1,12 +1,13 @@
-import { VerticalBox, Button, CheckBox, ProgressIndicator, ComboBox, HorizontalBox } from "std-widgets.slint";
+import { AboutSlint, Palette, VerticalBox, Button, ProgressIndicator, ComboBox, HorizontalBox } from "std-widgets.slint";
 
 export component MainWindow inherits Window {
     width: 500px;
-    height: 600px;
+    height: 660px;
     title: "Image Upscaler";
     icon: @image-url("../app.ico");
 
     callback files_dropped(string);
+    callback open-repository(string);
     in property <string> status_text: "Drag and Drop Image here or Select File";
     in property <image> preview_image;
     in property <bool> has_image: false;
@@ -23,12 +24,69 @@ export component MainWindow inherits Window {
     in-out property <int> selected_scale_index: 5;
     out property <string> selected_scale: root.scale_options[root.selected_scale_index];
 
+    private property <bool> is-kandinsky: root.selected_model == "kandinsky_image_sr_2.0_fp8.safetensors";
     in property <[string]> tile_options: ["256x256", "512x512"];
     in-out property <int> selected_tile_index: 1;
     out property <string> selected_tile: root.tile_options[root.selected_tile_index];
 
+    in property <string> model_folder;
+    in property <bool> default_models;
+    callback select_model_folder(bool);
+
     in-out property <string> output_folder: "";
     callback select_output_folder();
+
+    about := PopupWindow {
+        width: 400px;
+        height: 272px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: close-on-click-outside;
+        forward-focus: close-button;
+
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.foreground.transparentize(0.8);
+            border-width: 1px;
+            border-radius: 10px;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                Text {
+                    text: "Rust Image Upscaler";
+                    font-size: 22px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                repo := Text {
+                    text: "https://github.com/kirinonakar/rust_upscaler";
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    color: Palette.color-scheme == ColorScheme.dark ? #80caff : #075dad;
+                    opacity: link.has-hover ? 0.75 : 1;
+                    link := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-repository(repo.text); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    AboutSlint { width: 280px; height: 110px; }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    close-button := Button {
+                        text: "Close";
+                        width: 110px;
+                        primary: true;
+                        clicked => { about.close(); }
+                    }
+                }
+            }
+        }
+    }
 
     VerticalBox {
         spacing: 10px;
@@ -36,6 +94,11 @@ export component MainWindow inherits Window {
 
         Text {
             text: root.title;
+            opacity: title-touch.has-hover ? 0.75 : 1;
+            title-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { about.show(); }
+            }
             font-size: 24px;
             font-weight: 700;
             horizontal-alignment: center;
@@ -68,6 +131,34 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             spacing: 0px;
+            HorizontalBox {
+                alignment: center;
+                height: 50px;
+                Text {
+                    text: "Models: ";
+                    width: 60px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.default_models ? ".\\models" : root.model_folder;
+                    width: 140px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Button {
+                    text: "Browse...";
+                    width: 75px;
+                    enabled: !root.is_processing;
+                    clicked => { root.select_model_folder(false); }
+                }
+                Button {
+                    text: "Default";
+                    width: 60px;
+                    enabled: !root.is_processing && !root.default_models;
+                    clicked => { root.select_model_folder(true); }
+                }
+            }
             HorizontalBox {
                 alignment: center;
                 height: 50px; // Fixed height for 1 line
@@ -109,7 +200,12 @@ export component MainWindow inherits Window {
                      horizontal-alignment: right;
                      vertical-alignment: center;
                 }
-                ComboBox {
+                if root.is-kandinsky: Text {
+                    width: 300px;
+                    text: "1024x1024 (CUDA)";
+                    vertical-alignment: center;
+                }
+                if !root.is-kandinsky: ComboBox {
                     width: 300px;
                     model: root.tile_options;
                     current-index <=> root.selected_tile_index;

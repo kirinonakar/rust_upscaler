@@ -7,7 +7,7 @@ use image::{DynamicImage, GenericImageView};
 use image::codecs::png::{PngEncoder, CompressionType, FilterType};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use glob::glob;
+mod model_folder;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::Value;
@@ -61,7 +61,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
 }
 
-// --- General Model Trait / Enum ---
+#[cfg(feature = "kandinsky")]
+mod kandinsky;
+
+enum Backend {
+    DirectML(ModelType),
+    #[cfg(feature = "kandinsky")]
+    Cuda(kandinsky::Model),
+}
 enum ModelType {
     Onnx(Session),
 }
@@ -281,6 +288,30 @@ fn get_image_files(dir: &Path, paths: &mut Vec<PathBuf>) {
 
 // --- Main Application ---
 
+fn refresh_models(ui: &MainWindow, app: &Path, folder: &Path) {
+    let default = folder == app.join("models");
+    ui.set_model_folder(folder.to_string_lossy().as_ref().into());
+    ui.set_default_models(default);
+    let result = (|| -> Result<Vec<String>> {
+        if default && !folder.exists() {
+            std::fs::create_dir_all(folder)?;
+        }
+        model_folder::scan(folder)
+    })();
+    let (mut names, status) = match result {
+        Ok(names) if !names.is_empty() => (names, "Drag and Drop Image here or Select File".to_string()),
+        Ok(_) => (vec![], "No compatible models found. Choose a model folder.".to_string()),
+        Err(e) => (vec![], format!("Cannot read model folder: {e}")),
+    };
+    if names.is_empty() {
+        names.push("No models found".into());
+    }
+    let items: Vec<slint::SharedString> = names.into_iter().map(Into::into).collect();
+    ui.set_selected_model_index(0);
+    ui.set_models(std::rc::Rc::new(slint::VecModel::from(items)).into());
+    ui.set_status_text(status.into());
+}
+
 fn main() -> Result<()> {
     panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {:?}", info);
@@ -291,36 +322,67 @@ fn main() -> Result<()> {
     let ui_weak = ui.as_weak();
     APP_WINDOW_HANDLE.set(ui_weak.clone()).ok();
 
-    // 1. Scan for ONNX models
-    let mut model_files = Vec::new();
-    if let Ok(entries) = glob("*.onnx") {
-        for entry in entries.flatten() {
-            model_files.push(entry.to_string_lossy().into_owned());
+    #[cfg(target_os = "windows")]
+    ui.on_open_repository({
+        let weak = ui.as_weak();
+        move |url| {
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+            let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+            // The URL comes from the fixed link in the About popup.
+            let result = unsafe {
+                ShellExecuteW(null_mut(), null(), url.as_ptr(), null(), null(), SW_SHOWNORMAL)
+            };
+            if result as isize <= 32 {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_status_text("Could not open the GitHub page in your browser.".into());
+                }
+            }
+        }
+    });
+
+    let app = model_folder::app_dir()?;
+    match model_folder::configured(&app) {
+        Ok(folder) => refresh_models(&ui, &app, &folder),
+        Err(e) => {
+            refresh_models(&ui, &app, &app.join("models"));
+            ui.set_status_text(format!("Using default model folder: {e}").into());
         }
     }
-
-    if model_files.is_empty() {
-        ui.set_models(std::rc::Rc::new(slint::VecModel::from(vec![slint::SharedString::from("No models found")])).into());
-    } else {
-        model_files.sort();
-        let slint_models: Vec<slint::SharedString> = model_files.iter().map(|s| s.into()).collect();
-        ui.set_models(std::rc::Rc::new(slint::VecModel::from(slint_models)).into());
-        ui.set_selected_model_index(0);
-    }
-
+    ui.on_select_model_folder({
+        let weak = ui.as_weak();
+        move |reset| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_is_processing() { return; }
+            let folder = if reset {
+                app.join("models")
+            } else {
+                let current = PathBuf::from(ui.get_model_folder().as_str());
+                let picker = rfd::FileDialog::new().set_title("Select model folder");
+                let picker = if current.is_dir() { picker.set_directory(current) } else { picker };
+                let Some(path) = picker.pick_folder() else { return };
+                path
+            };
+            refresh_models(&ui, &app, &folder);
+            if let Err(e) = model_folder::save(&app, &folder) {
+                ui.set_status_text(format!("Folder changed for this session only: {e}").into());
+            }
+        }
+    });
     // 2. Handle files dropped
     ui.on_files_dropped({
         let ui_weak = ui_weak.clone();
         move |path| {
             let ui = ui_weak.unwrap();
             if ui.get_is_processing() { return; }
-            let model_path = ui.get_selected_model().to_string();
+            let model_name = ui.get_selected_model().to_string();
+            let folder = PathBuf::from(ui.get_model_folder().as_str());
             let scale_setting = ui.get_selected_scale().to_string();
             let tile_setting = ui.get_selected_tile().to_string();
             let output_folder_setting = ui.get_output_folder().to_string();
 
-            if model_path == "No models found" {
-                ui.set_status_text("Please put .onnx models in the folder".into());
+            if model_name == "No models found" {
+                ui.set_status_text("No compatible models found".into());
                 return;
             }
 
@@ -353,10 +415,15 @@ fn main() -> Result<()> {
 
             let ui_thread = ui_weak.clone();
             std::thread::spawn(move || {
-                println!("[ONNX] Initializing processing thread...");
+                println!("Initializing processing thread...");
                 let device = Device::Cpu;
 
-                let session_res: Result<Session> = (|| {
+                let session_res: Result<Backend> = (|| {
+                    #[cfg(feature = "kandinsky")]
+                    if model_name == kandinsky::NAME {
+                        update_status(&ui_thread, "Loading Kandinsky FP8 + AE on CUDA...".into(), 0.0);
+                        return kandinsky::Model::open(&folder).map(Backend::Cuda);
+                    }
                     use ort::execution_providers::DirectMLExecutionProvider;
                     
                     println!("[ONNX] Attempting to build DirectML environment...");
@@ -368,22 +435,22 @@ fn main() -> Result<()> {
                         .map_err(|e| anyhow::anyhow!("DirectML Initialization Failed: {}", e))?;
                     
                     println!("[ONNX] Builder accepted DirectML. Committing file...");
-                    let s = builder.commit_from_file(&model_path).map_err(anyhow::Error::msg)?;
+                    let s = builder.commit_from_file(folder.join(&model_name)).map_err(anyhow::Error::msg)?;
                     println!("[ONNX] Session committed. Model loaded.");
-                    Ok(s)
+                    Ok(Backend::DirectML(ModelType::Onnx(s)))
                 })();
                 
-                let session = match session_res {
+                let mut model = match session_res {
                     Ok(s) => s,
                     Err(e) => {
-                        let err_msg = format!("ONNX Load Error: {}", e);
+                        let err_msg = format!("Model Load Error: {}", e);
                         update_status(&ui_thread, err_msg, 0.0);
                         finalize(&ui_thread);
                         return;
                     }
                 };
 
-                let mut model = ModelType::Onnx(session);
+                let mut failed = false;
                 let total = paths.len();
 
                 for (i, p) in paths.iter().enumerate() {
@@ -408,13 +475,14 @@ fn main() -> Result<()> {
                             });
                         }
                         Err(e) => {
+                            failed = true;
                             let err_msg = format!("Process Error: {}", e);
                             update_status(&ui_thread, err_msg, i as f32 / total as f32);
                         }
                     }
                 }
 
-                update_status(&ui_thread, "Processing completed!".into(), 1.0);
+                if !failed { update_status(&ui_thread, "Processing completed!".into(), 1.0); }
                 finalize(&ui_thread);
             });
         }
@@ -462,7 +530,7 @@ fn main() -> Result<()> {
 
 fn process_image(
     path: &Path, 
-    model: &mut ModelType, 
+    backend: &mut Backend,
     device: &Device, 
     scale_setting: &str, 
     tile_setting: &str,
@@ -478,77 +546,34 @@ fn process_image(
         .with_guessed_format()?
         .decode()?;
     let (w, h) = img.dimensions();
-    let img_rgb = img.to_rgb8();
-    let data = img_rgb.into_raw();
-    
-    let norm_msg = "[Process] Normalizing tensor...".to_string();
-    println!("{}", norm_msg);
-    // Normalize to [0, 1]
-    let tensor = Tensor::from_vec(data, (h as usize, w as usize, 3), device)?
-        .permute((2, 0, 1))?
-        .to_dtype(DType::F32)?
-        .affine(1.0 / 255.0, 0.0)?
-        .unsqueeze(0)?;
+    let img_rgb = img.into_rgb8();
 
-    let fw_msg = "[Process] Starting model forward pass...".to_string();
-    println!("{}", fw_msg);
+    let mut out_img = match backend {
+        #[cfg(feature = "kandinsky")]
+        Backend::Cuda(model) => {
+            let factor = match scale_setting {
+                "x2" => 2,
+                "x3" | "x4" => 4,
+                other => {
+                    let mp = other.split('M').next().unwrap_or("").parse::<u64>()?;
+                    if mp * 1_000_000 <= 4 * w as u64 * h as u64 { 2 } else { 4 }
+                }
+            };
+            let result = model.upscale(&img_rgb, factor, |i, n| {
+                update_status(ui_thread, format!("Kandinsky {} - tile {}/{}", filename, i, n),
+                    (file_idx as f32 + i as f32 / n as f32) / total_files as f32);
+            })?;
 
-    // Parse tile size
-    let tile_size = if tile_setting.contains("256") { 256 } else { 512 };
-
-    // Inference (with progress reporting)
-    let output = match model {
-        ModelType::Onnx(s) => {
-            let (_b, _c, h_in, w_in) = tensor.dims4().map_err(anyhow::Error::msg)?;
-            if h_in > tile_size || w_in > tile_size {
-                println!("[ONNX] Large image detected ({}x{}), using tiling (size {})...", w_in, h_in, tile_size);
-                
-                let ui_thread_clone = ui_thread.clone();
-                let fname_clone = filename.clone();
-                let progress_callback = move |tile_idx: usize, total_tiles: usize| {
-                    let file_base_progress = file_idx as f32 / total_files as f32;
-                    let file_weight = 1.0 / total_files as f32;
-                    let tile_progress = tile_idx as f32 / total_tiles as f32;
-                    let total_progress = file_base_progress + (tile_progress * file_weight);
-                    
-                    let status = format!("Processing {} ({} / {}) - Tile {}/{}", fname_clone, file_idx + 1, total_files, tile_idx, total_tiles);
-                    update_status(&ui_thread_clone, status, total_progress);
-                };
-
-                ModelType::forward_tiled(&tensor, s, tile_size, progress_callback)?
-            } else {
-                model.forward(&tensor, tile_size)?
-            }
+            DynamicImage::ImageRgb8(result)
+        }
+        Backend::DirectML(model) => {
+            run_onnx(img_rgb, model, device, tile_setting, filename, ui_thread, file_idx, total_files)?
         }
     };
-    
-    let fw_end_msg = "[Process] Forward pass completed.".to_string();
-    println!("{}", fw_end_msg);
-    
-    // Denormalize
-    let dnorm_msg = "[Process] Denormalizing output...".to_string();
-    println!("{}", dnorm_msg);
-
-    let start_dnorm = std::time::Instant::now();
-    // Move to CPU first and then do operations if needed, or keep on GPU as much as possible
-    // For large images, doing affine(255.0) on GPU is faster.
-    let output = output.squeeze(0)?.clamp(0.0, 1.0)?.affine(255.0, 0.0)?.to_dtype(DType::U8)?;
-    let output = output.permute((1, 2, 0))?.to_device(&Device::Cpu)?;
-    let (oh, ow, _) = output.dims3()?;
-    let output_data = output.flatten_all()?.to_vec1::<u8>()?;
-    println!("[Process] Denormalization and CPU sync took {:?}", start_dnorm.elapsed()); // Changed start_tile to start_dnorm
-
-    let save_msg = format!("[Process] Saving output: {}x{}", ow, oh);
-    println!("{}", save_msg);
-
     let start_save = std::time::Instant::now();
-    let mut out_img: DynamicImage = DynamicImage::ImageRgb8(
-        image::RgbImage::from_raw(ow as u32, oh as u32, output_data)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create output image"))?
-    );
-    
+    let (ow, oh) = out_img.dimensions();
     // Scaling logic (Final resizing if target is pixels or x2/x3)
-    // The model is x4.
+
     let (target_w, target_h) = match scale_setting {
         "x2" => (w * 2, h * 2),
         "x3" => (w * 3, h * 3),
@@ -579,13 +604,87 @@ fn process_image(
     let file = std::fs::File::create(&out_path)?;
     let writer = std::io::BufWriter::new(file);
     let encoder = PngEncoder::new_with_quality(
-        writer, 
-        CompressionType::Fast, 
+        writer,
+        CompressionType::Fast,
         FilterType::NoFilter
     );
     out_img.write_with_encoder(encoder)?;
     println!("[Process] Image saving and post-processing took {:?}", start_save.elapsed());
     Ok(out_path)
+}
+
+fn run_onnx(
+    img_rgb: image::RgbImage, model: &mut ModelType, device: &Device, tile_setting: &str,
+    filename: String, ui_thread: &slint::Weak<MainWindow>, file_idx: usize, total_files: usize,
+) -> Result<DynamicImage> {
+    let (w, h) = img_rgb.dimensions();
+    let data = img_rgb.into_raw();
+
+    let norm_msg = "[Process] Normalizing tensor...".to_string();
+    println!("{}", norm_msg);
+    // Normalize to [0, 1]
+    let tensor = Tensor::from_vec(data, (h as usize, w as usize, 3), device)?
+        .permute((2, 0, 1))?
+        .to_dtype(DType::F32)?
+        .affine(1.0 / 255.0, 0.0)?
+        .unsqueeze(0)?;
+
+    let fw_msg = "[Process] Starting model forward pass...".to_string();
+    println!("{}", fw_msg);
+
+    // Parse tile size
+    let tile_size = if tile_setting.contains("256") { 256 } else { 512 };
+
+    // Inference (with progress reporting)
+    let output = match model {
+        ModelType::Onnx(s) => {
+            let (_b, _c, h_in, w_in) = tensor.dims4().map_err(anyhow::Error::msg)?;
+            if h_in > tile_size || w_in > tile_size {
+                println!("[ONNX] Large image detected ({}x{}), using tiling (size {})...", w_in, h_in, tile_size);
+
+                let ui_thread_clone = ui_thread.clone();
+                let fname_clone = filename.clone();
+                let progress_callback = move |tile_idx: usize, total_tiles: usize| {
+                    let file_base_progress = file_idx as f32 / total_files as f32;
+                    let file_weight = 1.0 / total_files as f32;
+                    let tile_progress = tile_idx as f32 / total_tiles as f32;
+                    let total_progress = file_base_progress + (tile_progress * file_weight);
+
+                    let status = format!("Processing {} ({} / {}) - Tile {}/{}", fname_clone, file_idx + 1, total_files, tile_idx, total_tiles);
+                    update_status(&ui_thread_clone, status, total_progress);
+                };
+
+                ModelType::forward_tiled(&tensor, s, tile_size, progress_callback)?
+            } else {
+                model.forward(&tensor, tile_size)?
+            }
+        }
+    };
+
+    let fw_end_msg = "[Process] Forward pass completed.".to_string();
+    println!("{}", fw_end_msg);
+
+    // Denormalize
+    let dnorm_msg = "[Process] Denormalizing output...".to_string();
+    println!("{}", dnorm_msg);
+
+    let start_dnorm = std::time::Instant::now();
+    // Move to CPU first and then do operations if needed, or keep on GPU as much as possible
+    // For large images, doing affine(255.0) on GPU is faster.
+    let output = output.squeeze(0)?.clamp(0.0, 1.0)?.affine(255.0, 0.0)?.to_dtype(DType::U8)?;
+    let output = output.permute((1, 2, 0))?.to_device(&Device::Cpu)?;
+    let (oh, ow, _) = output.dims3()?;
+    let output_data = output.flatten_all()?.to_vec1::<u8>()?;
+    println!("[Process] Denormalization and CPU sync took {:?}", start_dnorm.elapsed()); // Changed start_tile to start_dnorm
+
+    let save_msg = format!("[Process] Saving output: {}x{}", ow, oh);
+    println!("{}", save_msg);
+
+
+    Ok(DynamicImage::ImageRgb8(
+        image::RgbImage::from_raw(ow as u32, oh as u32, output_data)
+            .ok_or_else(|| anyhow::anyhow!("Failed to create output image"))?
+    ))
 }
 
 fn calculate_size(w: u32, h: u32, target_pixels: u32) -> (u32, u32) {
@@ -617,6 +716,3 @@ fn finalize(ui_weak: &slint::Weak<MainWindow>) {
         }
     });
 }
-
-
-
