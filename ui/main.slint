@@ -31,6 +31,17 @@ export component MainWindow inherits Window {
     in property <bool> is_processing: false;
     in property <float> progress: 0.0;
 
+    in property <string> elapsed;
+    in property <string> remaining;
+    in property <string> total;
+    callback refresh-time();
+    callback model-ready();
+    Timer {
+        interval: 1s;
+        running: root.is_processing;
+        triggered => { root.refresh-time(); }
+    }
+
     // Model list and scaling options
     in property <[string]> models: ["No models found"];
     in-out property <int> selected_model_index: 0;
@@ -130,6 +141,29 @@ export component MainWindow inherits Window {
 
         if (root.is_processing) : ProgressIndicator {
             progress: root.progress;
+        }
+
+        if (root.elapsed != "") : HorizontalLayout {
+            for item in [
+                { label: "Elapsed", value: root.elapsed },
+                { label: "Remaining", value: root.remaining },
+                { label: root.is_processing ? "Estimated Total" : "Total", value: root.total }
+            ] : VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: item.label;
+                    horizontal-alignment: center;
+                    font-size: 12px;
+                    opacity: 0.75;
+                }
+                Text {
+                    text: item.value;
+                    horizontal-alignment: center;
+                    font-size: 16px;
+                    font-weight: 600;
+                }
+            }
         }
 
         if (root.has_image) : Image {

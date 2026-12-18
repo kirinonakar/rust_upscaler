@@ -63,6 +63,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 mod kandinsky;
 mod installer;
+mod timing;
 
 enum Backend {
     DirectML(ModelType),
@@ -177,9 +178,6 @@ impl ModelType {
         for y in (0..h).step_by(tile_size) {
             let mut col_tensors = Vec::new();
             for x_pos in (0..w).step_by(tile_size) {
-                tile_counter += 1;
-                progress_cb(tile_counter, total_tiles);
-
                 let th = (tile_size).min(h - y);
                 let tw = (tile_size).min(w - x_pos);
                 
@@ -259,6 +257,8 @@ impl ModelType {
                 
                 println!("[Tiling] Tile at ({}, {}) processed in {:?}. (Padded: {}x{} -> {}x{}, Cropped: {}x{})", x_pos, y, tile_time, p_tw, p_th, out_w, out_h, crop_w, crop_h);
                 col_tensors.push(t_cropped);
+                tile_counter += 1;
+                progress_cb(tile_counter, total_tiles);
             }
             let row = Tensor::cat(&col_tensors, 3).map_err(anyhow::Error::msg)?;
             row_tensors.push(row);
@@ -341,6 +341,7 @@ fn main() -> Result<()> {
     });
 
     let app = model_folder::app_dir()?;
+    timing::connect(&ui);
     installer::connect(&ui);
     match model_folder::configured(&app) {
         Ok(folder) => refresh_models(&ui, &app, &folder),
@@ -410,8 +411,7 @@ fn main() -> Result<()> {
 
             if paths.is_empty() { return; }
 
-            ui.set_is_processing(true);
-            ui.set_progress(0.0);
+            timing::start(&ui, "Loading model...");
 
             let ui_thread = ui_weak.clone();
             std::thread::spawn(move || {
@@ -449,6 +449,7 @@ fn main() -> Result<()> {
                     }
                 };
 
+                let _ = ui_thread.upgrade_in_event_loop(|ui| ui.invoke_model_ready());
                 let mut failed = false;
                 let total = paths.len();
 
@@ -527,6 +528,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn inference_progress(file: usize, files: usize, completed: usize, tiles: usize) -> f32 {
+    // Reserve the last 5% of each file for resizing and saving.
+    (file as f32 + 0.95 * completed as f32 / tiles as f32) / files as f32
+}
+
 fn process_image(
     path: &Path, 
     backend: &mut Backend,
@@ -559,15 +565,17 @@ fn process_image(
             };
             let result = model.upscale(&img_rgb, factor, |i, n| {
                 update_status(ui_thread, format!("Kandinsky {} - tile {}/{}", filename, i, n),
-                    (file_idx as f32 + i as f32 / n as f32) / total_files as f32);
+                    inference_progress(file_idx, total_files, i, n));
             })?;
 
             DynamicImage::ImageRgb8(result)
         }
         Backend::DirectML(model) => {
-            run_onnx(img_rgb, model, device, tile_setting, filename, ui_thread, file_idx, total_files)?
+            run_onnx(img_rgb, model, device, tile_setting, filename.clone(), ui_thread, file_idx, total_files)?
         }
     };
+    update_status(ui_thread, format!("Saving {filename}..."),
+        inference_progress(file_idx, total_files, 1, 1));
     let start_save = std::time::Instant::now();
     let (ow, oh) = out_img.dimensions();
     // Scaling logic (Final resizing if target is pixels or x2/x3)
@@ -643,10 +651,7 @@ fn run_onnx(
                 let ui_thread_clone = ui_thread.clone();
                 let fname_clone = filename.clone();
                 let progress_callback = move |tile_idx: usize, total_tiles: usize| {
-                    let file_base_progress = file_idx as f32 / total_files as f32;
-                    let file_weight = 1.0 / total_files as f32;
-                    let tile_progress = tile_idx as f32 / total_tiles as f32;
-                    let total_progress = file_base_progress + (tile_progress * file_weight);
+                    let total_progress = inference_progress(file_idx, total_files, tile_idx, total_tiles);
 
                     let status = format!("Processing {} ({} / {}) - Tile {}/{}", fname_clone, file_idx + 1, total_files, tile_idx, total_tiles);
                     update_status(&ui_thread_clone, status, total_progress);
@@ -699,6 +704,7 @@ fn update_status(ui_weak: &slint::Weak<MainWindow>, text: String, progress: f32)
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_status_text(text.into());
                 ui.set_progress(progress);
+                ui.invoke_refresh_time();
             }
         }
     });
@@ -710,6 +716,7 @@ fn finalize(ui_weak: &slint::Weak<MainWindow>) {
         move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_is_processing(false);
+                ui.invoke_refresh_time();
             }
         }
     });

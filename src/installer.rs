@@ -37,7 +37,7 @@ pub fn connect(ui: &MainWindow) {
                 .pick_folder() else {return};
             Some(folder)
         };
-        ui.set_is_processing(true);
+        crate::timing::start(&ui, "Preparing LibTorch installation...");
         let weak = weak.clone();
         std::thread::spawn(move || {
             let result = model_folder::app_dir().and_then(|app| {
