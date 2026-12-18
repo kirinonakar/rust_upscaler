@@ -18,10 +18,16 @@ struct Tile {
     flush: i64,
 }
 
-extern "C" {
-    fn sr_new(err: *mut c_char, m: *mut *mut c_void, bf16: i32, windows: *const f32) -> i32;
-    fn sr_free(m: *mut c_void);
-    fn sr_load(
+struct Api {
+    _library: libloading::Library,
+    sr_new: unsafe extern "C" fn(
+        err: *mut c_char,
+        m: *mut *mut c_void,
+        bf16: i32,
+        windows: *const f32,
+    ) -> i32,
+    sr_free: unsafe extern "C" fn(m: *mut c_void),
+    sr_load: unsafe extern "C" fn(
         err: *mut c_char,
         m: *mut c_void,
         key: *const c_char,
@@ -29,15 +35,15 @@ extern "C" {
         dtype: i32,
         shape: *const i64,
         rank: usize,
-    ) -> i32;
-    fn sr_run(
+    ) -> i32,
+    sr_run: unsafe extern "C" fn(
         err: *mut c_char,
         m: *mut c_void,
         src: *const u8,
         dst: *mut u8,
         factor: i32,
         tile: *const Tile,
-    ) -> i32;
+    ) -> i32,
 }
 
 fn checked(f: impl FnOnce(*mut c_char) -> i32) -> Result<()> {
@@ -77,10 +83,10 @@ fn window(i: usize, first: bool, last: bool) -> f32 {
     }
 }
 
-pub struct Model(*mut c_void);
+pub struct Model(*mut c_void, &'static Api);
 impl Drop for Model {
     fn drop(&mut self) {
-        unsafe { sr_free(self.0) }
+        unsafe { (self.1.sr_free)(self.0) }
     }
 }
 impl Model {
@@ -88,13 +94,14 @@ impl Model {
         let (dit, vae) = files(folder)
             .with_context(|| format!("Missing {NAME} or ae.safetensors in {}", folder.display()))?;
 
+        let api = runtime()?;
         let mut ptr = std::ptr::null_mut();
         let bf16 = std::env::var("KANDINSKY_BF16").as_deref() == Ok("1");
         let windows: Vec<_> = (0..4)
             .flat_map(|edge| (0..SIZE).map(move |i| window(i, edge & 1 != 0, edge & 2 != 0)))
             .collect();
-        checked(|e| unsafe { sr_new(e, &mut ptr, bf16.into(), windows.as_ptr()) })?;
-        let model = Self(ptr);
+        checked(|e| unsafe { (api.sr_new)(e, &mut ptr, bf16.into(), windows.as_ptr()) })?;
+        let model = Self(ptr, api);
         model.load(&dit)?;
         model.load(&vae)?;
         Ok(model)
@@ -118,7 +125,7 @@ impl Model {
             let shape: Vec<i64> = t.shape().iter().map(|&v| v as i64).collect();
             let name = CString::new(key)?;
             checked(|e| unsafe {
-                sr_load(
+                (self.1.sr_load)(
                     e,
                     self.0,
                     name.as_ptr(),
@@ -175,7 +182,7 @@ impl Model {
                 let start = y * factor * ow * 3;
                 let rows = &mut output[start..start + flush * ow * 3];
                 checked(|e| unsafe {
-                    sr_run(
+                    (self.1.sr_run)(
                         e,
                         self.0,
                         input.as_ptr(),
@@ -270,4 +277,65 @@ mod tests {
         }
         Ok(())
     }
+}
+pub const BACKEND: &str = "kandinsky_backend.dll";
+pub const RUNTIME: &str = "kandinsky-runtime";
+static API: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
+
+pub fn loaded() -> bool {
+    API.get().is_some()
+}
+
+#[cfg(feature = "kandinsky")]
+pub fn write_backend(dir: &Path) -> Result<()> {
+    use std::io::Write;
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/kandinsky_backend.dll"));
+    let path = dir.join(BACKEND);
+    if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(bytes)?;
+        file.persist(path)?;
+    }
+    Ok(())
+}
+
+pub fn activate(dir: &Path) -> Result<()> {
+    use libloading::os::windows::{
+        Library, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    ensure!(!loaded(), "Restart before reinstalling LibTorch.");
+    ensure!(
+        dir.join("torch_cuda.dll").is_file(),
+        "Use LibTorch > Install to enable Kandinsky."
+    );
+    #[cfg(feature = "kandinsky")]
+    write_backend(dir)?;
+    // The module owns all four function pointers and remains loaded for the process lifetime.
+    unsafe {
+        let library: libloading::Library = Library::load_with_flags(
+            dir.join(BACKEND),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .context("Cannot load CUDA backend. Check LibTorch and NVIDIA driver")?
+        .into();
+        let api = Api {
+            sr_new: *library.get(b"sr_new")?,
+            sr_free: *library.get(b"sr_free")?,
+            sr_load: *library.get(b"sr_load")?,
+            sr_run: *library.get(b"sr_run")?,
+            _library: library,
+        };
+        API.set(api)
+            .map_err(|_| anyhow::anyhow!("Already loaded"))?;
+    }
+    Ok(())
+}
+
+fn runtime() -> Result<&'static Api> {
+    if !loaded() {
+        let app = crate::model_folder::app_dir()?;
+        let dir = app.join(RUNTIME);
+        activate(if dir.is_dir() { &dir } else { &app })?;
+    }
+    Ok(API.get().unwrap())
 }

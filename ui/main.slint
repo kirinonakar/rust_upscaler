@@ -2,7 +2,23 @@ import { AboutSlint, Palette, VerticalBox, Button, ProgressIndicator, ComboBox, 
 
 export component MainWindow inherits Window {
     width: 500px;
-    height: 660px;
+    height: 690px;
+    callback install-libtorch(bool);
+    MenuBar {
+        Menu {
+            title: "LibTorch";
+            MenuItem {
+                title: "Download and install... (2 GB)";
+                enabled: !root.is_processing;
+                activated => { root.install-libtorch(true); }
+            }
+            MenuItem {
+                title: "Install from folder...";
+                enabled: !root.is_processing;
+                activated => { root.install-libtorch(false); }
+            }
+        }
+    }
     title: "Image Upscaler";
     icon: @image-url("../app.ico");
 

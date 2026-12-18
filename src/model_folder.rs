@@ -53,7 +53,6 @@ pub fn scan(folder: &Path) -> Result<Vec<String>> {
             names.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
     }
-    #[cfg(feature = "kandinsky")]
     if crate::kandinsky::files(folder).is_some() {
         names.push(crate::kandinsky::NAME.to_owned());
     }
@@ -80,7 +79,6 @@ mod tests {
         fs::write(custom.join("selected.onnx"), [])?;
         save(&app, &custom)?;
         assert_eq!(scan(&configured(&app)?)?, ["selected.onnx"]);
-        #[cfg(feature = "kandinsky")]
         {
             fs::write(custom.join(crate::kandinsky::NAME), [])?;
             fs::write(custom.join("ae.safetensors"), [])?;

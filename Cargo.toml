@@ -19,11 +19,16 @@ ort = { version = "=2.0.0-rc.11", features = ["ndarray", "directml", "half"] }
 ndarray = "0.15"
 half = "2.4"
 
-safetensors = { version = "0.4.5", optional = true }
-memmap2 = { version = "0.9", optional = true }
+safetensors = { version = "0.4.5" }
+memmap2 = { version = "0.9" }
+
+libloading = "0.8"
+tempfile = "3"
+sha2 = "0.10"
+zip = { version = "1.1.4", default-features = false, features = ["deflate"] }
 
 [features]
-kandinsky = ["dep:safetensors", "dep:memmap2"]
+kandinsky = []
 
 [build-dependencies]
 cc = "1"

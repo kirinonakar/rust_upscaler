@@ -38,11 +38,29 @@ Both builds run on Windows 10 or 11. Choose a backend based on your GPU and mode
 ## 🚀 Getting Started
 ### 📥 Download
 You can download the latest version from the [Releases Page](https://github.com/kirinonakar/rust_upscaler/releases).<br>
-For Kandinsky support, you must [build the CUDA version from source](#kandinsky-imagesr-20-on-rtx-5090).
+For Kandinsky, use a package built with [CUDA support](#kandinsky-imagesr-20-on-rtx-5090).
 
-### 1. Model Setup
-Place your ONNX files, the Kandinsky checkpoint pair, or both in the `models`
-folder beside the executable. The app scans this folder at startup.
+### 1. Install LibTorch and download models
+
+**ONNX users can skip LibTorch.** The app starts without Torch DLLs.
+
+1. For Kandinsky, open `rust_upscaler.exe` and choose **LibTorch → Download and install... (2 GB)**.
+   If you already have LibTorch or ComfyUI Portable, choose **LibTorch → Install from folder...** instead.
+2. Download the models separately and place them in the **`models` folder next to `rust_upscaler.exe`**.
+   For ONNX, download a compatible `.onnx` file from [OpenModelDB](https://openmodeldb.info/).
+   For Kandinsky, [download both checkpoints](#download-kandinsky-models) and rename the VAE to `ae.safetensors`.
+3. Restart the app or select the folder with **Models → Browse...** to refresh the model list.
+
+Example folder with both types of models
+
+```text
+rust_upscaler.exe
+DirectML.dll
+models/
+    example.onnx
+    kandinsky_image_sr_2.0_fp8.safetensors
+    ae.safetensors
+```
 
 To use an existing model collection, choose **Models → Browse...**. The app
 refreshes the list immediately and saves the folder path in `model-folder.json`
@@ -154,9 +172,29 @@ $env:LIBTORCH = "D:\libtorch"
 
 ### Model setup
 
-Both build options copy the programs and runtime DLLs into
-`target\Kandinsky-5090`. Keep the DLLs beside the executables. You can run
-the packaged programs without Python, ComfyUI or the `LIBTORCH` variable.
+Both options package the two executables and `DirectML.dll` in
+`target\Kandinsky-5090`. Keep these files together. The app starts and runs
+ONNX without LibTorch. The Kandinsky build embeds the small native backend.
+The plain Cargo build requires a separate matching `kandinsky_backend.dll`
+beside the executable or in an existing installed runtime for online installation.
+
+### Install LibTorch in the app
+
+Open `rust_upscaler.exe` from a writable directory. Choose either option in
+the **LibTorch** menu.
+
+- **Download and install** downloads the Windows PyTorch 2.14.1+cu130 wheel
+  (about 2 GB) with Windows curl, checks SHA-256 and extracts the runtime DLLs.
+  Allow 6 GB free during installation. Python is unnecessary.
+- **Install from folder** copies DLLs from a trusted matching LibTorch root,
+  Torch library directory or ComfyUI Portable root.
+
+Both programs use the installed `kandinsky-runtime` directory beside the
+executables. Legacy DLLs beside the executable also work in the Kandinsky build.
+Restart before reinstalling if the runtime is already loaded. Install the
+model checkpoints separately.
+
+### Download Kandinsky models
 
 Download both files from Hugging Face and save them together in
 `target\Kandinsky-5090\models` or your selected model folder.
@@ -204,8 +242,9 @@ launch. This expands the FP8 weights once and uses more VRAM. Only the
 exact value `1` enables this mode. Set `0` or unset the variable to restore
 FP8. Floating-point results can differ from ComfyUI.
 
-To run the GPU smoke test, set `KANDINSKY_MODELS`, add `%LIBTORCH%\lib` to
-PATH and use the same MSVC developer shell as for the build.
+To run the GPU smoke test, set `KANDINSKY_MODELS`, copy the installed
+`kandinsky-runtime` folder under `target\release\deps` and use the same
+MSVC developer shell as for the build.
 
 ```text
 cargo test --release --features kandinsky --bin kandinsky -- --include-ignored

@@ -61,12 +61,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
 }
 
-#[cfg(feature = "kandinsky")]
 mod kandinsky;
+mod installer;
 
 enum Backend {
     DirectML(ModelType),
-    #[cfg(feature = "kandinsky")]
     Cuda(kandinsky::Model),
 }
 enum ModelType {
@@ -342,6 +341,7 @@ fn main() -> Result<()> {
     });
 
     let app = model_folder::app_dir()?;
+    installer::connect(&ui);
     match model_folder::configured(&app) {
         Ok(folder) => refresh_models(&ui, &app, &folder),
         Err(e) => {
@@ -419,7 +419,6 @@ fn main() -> Result<()> {
                 let device = Device::Cpu;
 
                 let session_res: Result<Backend> = (|| {
-                    #[cfg(feature = "kandinsky")]
                     if model_name == kandinsky::NAME {
                         update_status(&ui_thread, "Loading Kandinsky FP8 + AE on CUDA...".into(), 0.0);
                         return kandinsky::Model::open(&folder).map(Backend::Cuda);
@@ -549,7 +548,6 @@ fn process_image(
     let img_rgb = img.into_rgb8();
 
     let mut out_img = match backend {
-        #[cfg(feature = "kandinsky")]
         Backend::Cuda(model) => {
             let factor = match scale_setting {
                 "x2" => 2,

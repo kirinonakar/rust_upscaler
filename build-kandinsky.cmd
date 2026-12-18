@@ -10,9 +10,7 @@ if not defined VCToolsInstallDir (
 )
 if not defined VCToolsInstallDir exit /b 1
 set "CXX=cl.exe"
-set "PATH=%LIBTORCH%\lib;%PATH%"
 cargo build --locked --release --features kandinsky || exit /b 1
 if not exist target\Kandinsky-5090\models mkdir target\Kandinsky-5090\models
 for %%F in (kandinsky.exe rust_upscaler.exe DirectML.dll) do copy /y "target\release\%%F" target\Kandinsky-5090\ >nul || exit /b 1
-for %%F in ("%LIBTORCH%\lib\*.dll") do if /i not "%%~nxF"=="torch_python.dll" if /i not "%%~nxF"=="shm.dll" copy /y "%%F" target\Kandinsky-5090\ >nul || exit /b 1
 echo Built target\Kandinsky-5090
