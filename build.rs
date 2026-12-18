@@ -19,19 +19,29 @@ fn main() {
             .opt_level(2)
             .file("native/sr.cpp")
             .compile("sr");
-        cc::Build::new()
-            .cuda(true)
-            .cargo_metadata(false)
-            .cudart("static")
-            .flag("-arch=sm_120")
-            .warnings(false)
-            .opt_level(3)
-            .file("native/fused.cu")
-            .compile("fused");
-        // Only the optional backend DLL imports Torch. Both executables stay independent.
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         println!("cargo:rerun-if-env-changed=CUDA_PATH");
         let cuda = std::path::PathBuf::from(std::env::var_os("CUDA_PATH").expect("Set CUDA_PATH"));
+        // Compile the single CUDA object directly so cc doesn't probe nvcc as a host compiler.
+        println!("cargo:rerun-if-env-changed=NVCC");
+        let nvcc = std::env::var_os("NVCC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cuda.join("bin/nvcc.exe"));
+        let status = std::process::Command::new(nvcc)
+            .args([
+                "-c",
+                "native/fused.cu",
+                "-arch=sm_120",
+                "-O3",
+                "-Xcompiler=/MD,/utf-8",
+                "-o",
+            ])
+            .arg(out.join("fused.obj"))
+            .status()
+            .expect("Run nvcc from CUDA_PATH or set NVCC");
+        assert!(status.success(), "CUDA compilation failed");
+
+        // Only the optional backend DLL imports Torch. Both executables stay independent.
         let status = std::process::Command::new("link.exe")
             .current_dir(out)
             .args([
@@ -42,7 +52,7 @@ fn main() {
                 "/EXPORT:sr_run",
                 "/EXPORT:sr_free",
                 "sr.lib",
-                "fused.lib",
+                "fused.obj",
             ])
             .arg(cuda.join("lib/x64/cudart_static.lib"))
             .args(
