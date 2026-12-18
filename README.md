@@ -1,8 +1,8 @@
 # Rust Image Upscaler
 
-Rust Image Upscaler is a Windows app built with **Rust** and **Slint UI**. You can switch between ONNX models and [**Kandinsky ImageSR 2.0**](#kandinsky-imagesr-20) in the same **Model** dropdown.
+Rust Image Upscaler is a Windows app built with **Rust** and **Slint UI**. You can switch between ONNX models and [**Kandinsky ImageSR 2.0**](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) in the same **Model** dropdown.
 
-ONNX models run through **ONNX Runtime** with **DirectML** on NVIDIA, AMD, and Intel GPUs. Kandinsky uses **CUDA** and **LibTorch** on compatible NVIDIA GPUs, including the GeForce RTX 50 series.
+ONNX models run through **ONNX Runtime** with **DirectML** on NVIDIA, AMD, and Intel GPUs. [Kandinsky](#kandinsky-imagesr-20) uses **CUDA** and **LibTorch** on compatible NVIDIA GPUs, including the GeForce RTX 50 series.
 
 ![Slint UI](https://img.shields.io/badge/UI-Slint-blue)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange)
