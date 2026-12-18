@@ -36,9 +36,9 @@ Both builds run on Windows 10 or 11. Choose a backend based on your GPU and mode
 ---
 
 ## 🚀 Getting Started
+
 ### 📥 Download
 You can download the latest version from the [Releases Page](https://github.com/kirinonakar/rust_upscaler/releases).<br>
-For Kandinsky, use a package built with [CUDA support](#kandinsky-imagesr-20-on-rtx-5090).
 
 ### 1. Install LibTorch and download models
 
