@@ -2,7 +2,7 @@
 slint::include_modules!();
 
 use anyhow::Result;
-use candle_core::{DType, Device, Tensor};
+mod onnx;
 use image::{DynamicImage, GenericImageView};
 use image::codecs::png::{PngEncoder, CompressionType, FilterType};
 use std::path::{Path, PathBuf};
@@ -10,8 +10,7 @@ use std::sync::OnceLock;
 mod model_folder;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
-use ort::value::Value;
-use half::f16;
+use std::io::Write;
 
 use std::panic;
 
@@ -66,208 +65,8 @@ mod installer;
 mod timing;
 
 enum Backend {
-    DirectML(ModelType),
+    DirectML(Session),
     Cuda(kandinsky::Model),
-}
-enum ModelType {
-    Onnx(Session),
-}
-
-impl ModelType {
-    fn forward(&mut self, x: &Tensor, tile_size: usize) -> Result<Tensor> {
-        match self {
-            ModelType::Onnx(s) => {
-                let device = x.device().clone();
-                let (b, c, h, w) = x.dims4().map_err(anyhow::Error::msg)?;
-                
-                // This is now purely for non-tiled or simple cases if called directly.
-                // tiling is handled at a higher level in process_image for better progress reporting.
-                if h > tile_size || w > tile_size {
-                    // Fallback to tiling without callback if called this way
-                    Self::forward_tiled(x, s, tile_size, |_, _| {})
-                } else {
-                    println!("[ONNX] Standard inference. Shape: [{}, {}, {}, {}]", b, c, h, w);
-                    
-                    // Ensure dimensions are multiples of 32
-                    let h_32 = (h + 31) / 32 * 32;
-                    let w_32 = (w + 31) / 32 * 32;
-                    
-                    let x_padded = if h_32 > h || w_32 > w {
-                        x.pad_with_zeros(2, 0, h_32 - h)?
-                         .pad_with_zeros(3, 0, w_32 - w)?
-                    } else {
-                        x.clone()
-                    };
-
-                    let data = x_padded.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-                    let input_metas: Vec<(String, bool)> = s.inputs().iter().map(|i| {
-                        (i.name().to_string(), format!("{:?}", i).contains("Float16"))
-                    }).collect();
-
-                    let mut input_feed = Vec::new();
-                    for (name, is_fp16) in input_metas {
-                        if name == "alpha" {
-                            let alpha_val = Value::from_array((Vec::<i64>::new(), vec![1i64])).map_err(anyhow::Error::msg)?;
-                            input_feed.push((name, alpha_val.into_dyn()));
-                        } else {
-                            if is_fp16 {
-                                let data_f16: Vec<f16> = data.iter().map(|&f| f16::from_f32(f)).collect();
-                                let input_val = Value::from_array(([b, c, h_32, w_32], data_f16)).map_err(anyhow::Error::msg)?;
-                                input_feed.push((name, input_val.into_dyn()));
-                            } else {
-                                let input_val = Value::from_array(([b, c, h_32, w_32], data.clone())).map_err(anyhow::Error::msg)?;
-                                input_feed.push((name, input_val.into_dyn()));
-                            }
-                        }
-                    }
-
-                    let start = std::time::Instant::now();
-                    let outputs = s.run(input_feed.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()).map_err(anyhow::Error::msg)?;
-                    println!("[ONNX] Inference completed in {:?}", start.elapsed());
-                    
-                    let output_val = outputs.iter().next().map(|(_, v)| v).ok_or_else(|| anyhow::anyhow!("No outputs from model"))?;
-                    
-                    let (dims, output_vec) = if let Ok((dims, slice)) = output_val.try_extract_tensor::<f32>() {
-                        (dims.iter().map(|&d| d as usize).collect::<Vec<_>>(), slice.to_vec())
-                    } else if let Ok((dims, slice)) = output_val.try_extract_tensor::<f16>() {
-                        (dims.iter().map(|&d| d as usize).collect::<Vec<_>>(), slice.iter().map(|&f| f.to_f32()).collect())
-                    } else {
-                        return Err(anyhow::anyhow!("Unsupported output type"));
-                    };
-
-                    let t_out = if dims.len() == 4 {
-                        Tensor::from_vec(output_vec, (dims[0], dims[1], dims[2], dims[3]), &device).map_err(anyhow::Error::msg)?
-                    } else if dims.len() == 3 {
-                        Tensor::from_vec(output_vec, (1, dims[0], dims[1], dims[2]), &device).map_err(anyhow::Error::msg)?
-                    } else {
-                        return Err(anyhow::anyhow!("Unsupported output shape: {:?}", dims));
-                    };
-
-                    // Crop back to original scale
-                    let scale = dims[2] / h_32;
-                    if h_32 > h || w_32 > w {
-                        Ok(t_out.narrow(2, 0, h * scale)?.narrow(3, 0, w * scale)?)
-                    } else {
-                        Ok(t_out)
-                    }
-                }
-            }
-        }
-    }
-
-    fn forward_tiled<F>(x: &Tensor, s: &mut Session, tile_size: usize, mut progress_cb: F) -> Result<Tensor> 
-    where F: FnMut(usize, usize) {
-        let start_all = std::time::Instant::now();
-        let device = x.device().clone();
-        let (b, c, h, w) = x.dims4().map_err(anyhow::Error::msg)?;
-        let input_metas: Vec<(String, bool)> = s.inputs().iter().map(|i| {
-            (i.name().to_string(), format!("{:?}", i).contains("Float16"))
-        }).collect();
-        
-        // Settings for high quality tiling
-        let pad = 32; // Overlap/Padding size to avoid edge artifacts. 32 is standard for high quality.
-        let mut scale = 0;
-        
-        let mut row_tensors = Vec::new();
-        
-        let num_y_steps = (h + tile_size - 1) / tile_size;
-        let num_x_steps = (w + tile_size - 1) / tile_size;
-        let total_tiles = num_y_steps * num_x_steps;
-        let mut tile_counter = 0;
-
-        for y in (0..h).step_by(tile_size) {
-            let mut col_tensors = Vec::new();
-            for x_pos in (0..w).step_by(tile_size) {
-                let th = (tile_size).min(h - y);
-                let tw = (tile_size).min(w - x_pos);
-                
-                // Calculate padded coordinates
-                let y1 = if y > pad { y - pad } else { 0 };
-                let y2 = (y + th + pad).min(h);
-                let x1 = if x_pos > pad { x_pos - pad } else { 0 };
-                let x2 = (x_pos + tw + pad).min(w);
-                
-                let p_th = y2 - y1;
-                let p_tw = x2 - x1;
-                
-                // Ensure tile dimensions are multiples of 32
-                let p_th_32 = (p_th + 31) / 32 * 32;
-                let p_tw_32 = (p_tw + 31) / 32 * 32;
-
-                let tile = x.narrow(2, y1, p_th)?.narrow(3, x1, p_tw)?;
-                
-                // Pad if necessary
-                let tile = if p_th_32 > p_th || p_tw_32 > p_tw {
-                    tile.pad_with_zeros(2, 0, p_th_32 - p_th)?
-                        .pad_with_zeros(3, 0, p_tw_32 - p_tw)?
-                } else {
-                    tile
-                };
-
-                let data = tile.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-                
-                let mut input_feed = Vec::new();
-                for (name, is_fp16) in input_metas.iter() {
-                    if name == "alpha" {
-                        let alpha_val = Value::from_array((Vec::<i64>::new(), vec![1i64])).map_err(anyhow::Error::msg)?;
-                        input_feed.push((name.clone(), alpha_val.into_dyn()));
-                    } else {
-                        if *is_fp16 {
-                            let data_f16: Vec<f16> = data.iter().map(|&f| f16::from_f32(f)).collect();
-                            let input_val = Value::from_array(([b, c, p_th_32, p_tw_32], data_f16)).map_err(anyhow::Error::msg)?;
-                            input_feed.push((name.clone(), input_val.into_dyn()));
-                        } else {
-                            let input_val = Value::from_array(([b, c, p_th_32, p_tw_32], data.clone())).map_err(anyhow::Error::msg)?;
-                            input_feed.push((name.clone(), input_val.into_dyn()));
-                        }
-                    }
-                }
-
-                let start_tile = std::time::Instant::now();
-                let outputs = s.run(input_feed.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()).map_err(anyhow::Error::msg)?;
-                let tile_time = start_tile.elapsed();
-                
-                let output_val = outputs.iter().next().map(|(_, v)| v).ok_or_else(|| anyhow::anyhow!("No outputs from model"))?;
-                
-                let (dims, output_vec) = if let Ok((dims, slice)) = output_val.try_extract_tensor::<f32>() {
-                    (dims.iter().map(|&d| d as usize).collect::<Vec<_>>(), slice.to_vec())
-                } else if let Ok((dims, slice)) = output_val.try_extract_tensor::<f16>() {
-                    (dims.iter().map(|&d| d as usize).collect::<Vec<_>>(), slice.iter().map(|&f| f.to_f32()).collect())
-                } else {
-                    return Err(anyhow::anyhow!("Unsupported output type"));
-                };
-                
-                let out_h = dims[2];
-                let out_w = dims[3];
-                
-                if scale == 0 {
-                    scale = out_h / p_th;
-                    println!("[Tiling] Detected scale factor: {}", scale);
-                }
-                
-                let t_out = Tensor::from_vec(output_vec, (dims[0], dims[1], out_h, out_w), &device).map_err(anyhow::Error::msg)?;
-                
-                // Crop out the padding from the upscaled tile
-                let crop_y = (y - y1) * scale;
-                let crop_x = (x_pos - x1) * scale;
-                let crop_h = th * scale;
-                let crop_w = tw * scale;
-                
-                let t_cropped = t_out.narrow(2, crop_y, crop_h)?.narrow(3, crop_x, crop_w)?;
-                
-                println!("[Tiling] Tile at ({}, {}) processed in {:?}. (Padded: {}x{} -> {}x{}, Cropped: {}x{})", x_pos, y, tile_time, p_tw, p_th, out_w, out_h, crop_w, crop_h);
-                col_tensors.push(t_cropped);
-                tile_counter += 1;
-                progress_cb(tile_counter, total_tiles);
-            }
-            let row = Tensor::cat(&col_tensors, 3).map_err(anyhow::Error::msg)?;
-            row_tensors.push(row);
-        }
-        
-        let final_tensor = Tensor::cat(&row_tensors, 2).map_err(anyhow::Error::msg)?;
-        println!("[Tiling] Total tiling inference and assembly completed in {:?}", start_all.elapsed());
-        Ok(final_tensor)
-    }
 }
 
 fn get_image_files(dir: &Path, paths: &mut Vec<PathBuf>) {
@@ -416,7 +215,6 @@ fn main() -> Result<()> {
             let ui_thread = ui_weak.clone();
             std::thread::spawn(move || {
                 println!("Initializing processing thread...");
-                let device = Device::Cpu;
 
                 let session_res: Result<Backend> = (|| {
                     if model_name == kandinsky::NAME {
@@ -436,7 +234,7 @@ fn main() -> Result<()> {
                     println!("[ONNX] Builder accepted DirectML. Committing file...");
                     let s = builder.commit_from_file(folder.join(&model_name)).map_err(anyhow::Error::msg)?;
                     println!("[ONNX] Session committed. Model loaded.");
-                    Ok(Backend::DirectML(ModelType::Onnx(s)))
+                    Ok(Backend::DirectML(s))
                 })();
                 
                 let mut model = match session_res {
@@ -458,20 +256,13 @@ fn main() -> Result<()> {
                     let status = format!("Processing {} ({} / {}) - Inference start...", filename, i + 1, total);
                     update_status(&ui_thread, status.clone(), i as f32 / total as f32);
 
-                    match process_image(p, &mut model, &device, &scale_setting, &tile_setting, &output_folder_setting, &ui_thread, i, total) {
-                        Ok(out_p) => {
+                    match process_image(p, &mut model, &scale_setting, &tile_setting, &output_folder_setting, &ui_thread, i, total) {
+                        Ok(preview) => {
                             let done_msg = format!("Finished processing {}!", filename);
                             update_status(&ui_thread, done_msg.clone(), (i + 1) as f32 / total as f32);
-                            let _ = slint::invoke_from_event_loop({
-                                let ui_weak = ui_thread.clone();
-                                move || {
-                                    if let Some(ui) = ui_weak.upgrade() {
-                                        if let Ok(img) = slint::Image::load_from_path(&out_p) {
-                                            ui.set_preview_image(img);
-                                            ui.set_has_image(true);
-                                        }
-                                    }
-                                }
+                            let _ = ui_thread.upgrade_in_event_loop(move |ui| {
+                                ui.set_preview_image(slint::Image::from_rgb8(preview));
+                                ui.set_has_image(true);
                             });
                         }
                         Err(e) => {
@@ -536,14 +327,13 @@ fn inference_progress(file: usize, files: usize, completed: usize, tiles: usize)
 fn process_image(
     path: &Path, 
     backend: &mut Backend,
-    device: &Device, 
     scale_setting: &str, 
     tile_setting: &str,
     output_folder_setting: &str,
     ui_thread: &slint::Weak<MainWindow>,
     file_idx: usize,
     total_files: usize
-) -> Result<PathBuf> {
+) -> Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
     let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     let start_msg = format!("[Process] Loading image: {:?}", path);
     println!("{}", start_msg);
@@ -571,9 +361,14 @@ fn process_image(
             DynamicImage::ImageRgb8(result)
         }
         Backend::DirectML(model) => {
-            run_onnx(img_rgb, model, device, tile_setting, filename.clone(), ui_thread, file_idx, total_files)?
+            let size = if tile_setting.contains("256") { 256 } else { 512 };
+            DynamicImage::ImageRgb8(onnx::upscale(&img_rgb, model, size, |i, n| {
+                update_status(ui_thread, format!("Processing {filename} - Tile {i}/{n}"),
+                    inference_progress(file_idx, total_files, i, n));
+            })?)
         }
     };
+    drop(img_rgb);
     update_status(ui_thread, format!("Saving {filename}..."),
         inference_progress(file_idx, total_files, 1, 1));
     let start_save = std::time::Instant::now();
@@ -597,97 +392,51 @@ fn process_image(
         out_img = out_img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
     }
 
-    let stem = path.file_stem().unwrap().to_string_lossy();
-    let out_path = if output_folder_setting.is_empty() {
-        path.with_file_name(format!("{}_upscaled.png", stem))
-    } else {
-        let mut p = PathBuf::from(output_folder_setting);
-        p.push(format!("{}_upscaled.png", stem));
-        p
-    };
-    
-    // Fast PNG saving: Use 'Fast' compression and 'NoFilter' to significantly reduce CPU time.
-    let file = std::fs::File::create(&out_path)?;
-    let writer = std::io::BufWriter::new(file);
-    let encoder = PngEncoder::new_with_quality(
-        writer,
-        CompressionType::Fast,
-        FilterType::NoFilter
-    );
-    out_img.write_with_encoder(encoder)?;
-    println!("[Process] Image saving and post-processing took {:?}", start_save.elapsed());
-    Ok(out_path)
+    let out_path = save_output(&out_img, path, output_folder_setting)?;
+    println!("[Process] Saved {out_path:?} in {:?}", start_save.elapsed());
+    Ok(preview(&out_img))
 }
 
-fn run_onnx(
-    img_rgb: image::RgbImage, model: &mut ModelType, device: &Device, tile_setting: &str,
-    filename: String, ui_thread: &slint::Weak<MainWindow>, file_idx: usize, total_files: usize,
-) -> Result<DynamicImage> {
-    let (w, h) = img_rgb.dimensions();
-    let data = img_rgb.into_raw();
-
-    let norm_msg = "[Process] Normalizing tensor...".to_string();
-    println!("{}", norm_msg);
-    // Normalize to [0, 1]
-    let tensor = Tensor::from_vec(data, (h as usize, w as usize, 3), device)?
-        .permute((2, 0, 1))?
-        .to_dtype(DType::F32)?
-        .affine(1.0 / 255.0, 0.0)?
-        .unsqueeze(0)?;
-
-    let fw_msg = "[Process] Starting model forward pass...".to_string();
-    println!("{}", fw_msg);
-
-    // Parse tile size
-    let tile_size = if tile_setting.contains("256") { 256 } else { 512 };
-
-    // Inference (with progress reporting)
-    let output = match model {
-        ModelType::Onnx(s) => {
-            let (_b, _c, h_in, w_in) = tensor.dims4().map_err(anyhow::Error::msg)?;
-            if h_in > tile_size || w_in > tile_size {
-                println!("[ONNX] Large image detected ({}x{}), using tiling (size {})...", w_in, h_in, tile_size);
-
-                let ui_thread_clone = ui_thread.clone();
-                let fname_clone = filename.clone();
-                let progress_callback = move |tile_idx: usize, total_tiles: usize| {
-                    let total_progress = inference_progress(file_idx, total_files, tile_idx, total_tiles);
-
-                    let status = format!("Processing {} ({} / {}) - Tile {}/{}", fname_clone, file_idx + 1, total_files, tile_idx, total_tiles);
-                    update_status(&ui_thread_clone, status, total_progress);
-                };
-
-                ModelType::forward_tiled(&tensor, s, tile_size, progress_callback)?
-            } else {
-                model.forward(&tensor, tile_size)?
-            }
-        }
+fn preview(img: &DynamicImage) -> slint::SharedPixelBuffer<slint::Rgb8Pixel> {
+    let small;
+    let source = if img.width().max(img.height()) > 1024 {
+        small = img.thumbnail(1024, 1024);
+        &small
+    } else {
+        img
     };
+    slint::SharedPixelBuffer::clone_from_slice(source.as_bytes(), source.width(), source.height())
+}
 
-    let fw_end_msg = "[Process] Forward pass completed.".to_string();
-    println!("{}", fw_end_msg);
-
-    // Denormalize
-    let dnorm_msg = "[Process] Denormalizing output...".to_string();
-    println!("{}", dnorm_msg);
-
-    let start_dnorm = std::time::Instant::now();
-    // Move to CPU first and then do operations if needed, or keep on GPU as much as possible
-    // For large images, doing affine(255.0) on GPU is faster.
-    let output = output.squeeze(0)?.clamp(0.0, 1.0)?.affine(255.0, 0.0)?.to_dtype(DType::U8)?;
-    let output = output.permute((1, 2, 0))?.to_device(&Device::Cpu)?;
-    let (oh, ow, _) = output.dims3()?;
-    let output_data = output.flatten_all()?.to_vec1::<u8>()?;
-    println!("[Process] Denormalization and CPU sync took {:?}", start_dnorm.elapsed()); // Changed start_tile to start_dnorm
-
-    let save_msg = format!("[Process] Saving output: {}x{}", ow, oh);
-    println!("{}", save_msg);
-
-
-    Ok(DynamicImage::ImageRgb8(
-        image::RgbImage::from_raw(ow as u32, oh as u32, output_data)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create output image"))?
-    ))
+fn save_output(img: &DynamicImage, input: &Path, folder: &str) -> Result<PathBuf> {
+    let dir = if folder.is_empty() {
+        input.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    } else {
+        Path::new(folder)
+    };
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+        img.write_with_encoder(PngEncoder::new_with_quality(
+            &mut writer, CompressionType::Fast, FilterType::NoFilter,
+        ))?;
+        writer.flush()?;
+    }
+    // Publish only complete files, even if another worker chooses the same name.
+    let mut index = 1u64;
+    loop {
+        let suffix = if index == 1 { String::new() } else { format!("_{index}") };
+        let dest = dir.join(format!("{stem}_upscaled{suffix}.png"));
+        match temp.persist_noclobber(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temp = e.file;
+                index += 1;
+            }
+            Err(e) => return Err(e.error.into()),
+        }
+    }
 }
 
 fn calculate_size(w: u32, h: u32, target_pixels: u32) -> (u32, u32) {
@@ -720,4 +469,33 @@ fn finalize(ui_weak: &slint::Weak<MainWindow>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn save_preserves_existing_and_duplicate_names() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().to_str().unwrap();
+        let existing = dir.path().join("a_upscaled.png");
+        std::fs::write(&existing, b"existing")?;
+        let img = DynamicImage::new_rgb8(3, 2);
+        for (name, suffix) in [("one/a.jpg", 2), ("two/a.png", 3)] {
+            let path = save_output(&img, Path::new(name), folder)?;
+            assert_eq!(path, dir.path().join(format!("a_upscaled_{suffix}.png")));
+            assert_eq!(image::open(path)?.dimensions(), (3, 2));
+        }
+        assert_eq!(std::fs::read(existing)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_fits_without_enlarging() {
+        for (w, h, expected) in [(4096, 1024, (1024, 256)), (10, 30, (10, 30))] {
+            let buf = preview(&DynamicImage::new_rgb8(w, h));
+            assert_eq!((buf.width(), buf.height()), expected);
+        }
+    }
 }

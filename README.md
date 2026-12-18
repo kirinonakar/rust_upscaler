@@ -1,13 +1,14 @@
 # Rust Image Upscaler
 
-A high-performance image upscaling application written in **Rust**, powered by **ONNX Runtime** and **Slint UI**. This app is designed for Windows and utilizes **DirectML** for GPU acceleration across NVIDIA, AMD, and Intel graphics cards.
+Rust Image Upscaler is a Windows app built with **Rust** and **Slint UI**. You can switch between ONNX models and [**Kandinsky ImageSR 2.0**](#kandinsky-imagesr-20) in the same **Model** dropdown.
 
-For the optional CUDA build, see [Kandinsky ImageSR 2.0 on RTX 5090](#kandinsky-imagesr-20-on-rtx-5090).
+ONNX models run through **ONNX Runtime** with **DirectML** on NVIDIA, AMD, and Intel GPUs. Kandinsky uses **CUDA** and **LibTorch** on compatible NVIDIA GPUs, including the GeForce RTX 50 series.
 
 ![Slint UI](https://img.shields.io/badge/UI-Slint-blue)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange)
 ![ONNX](https://img.shields.io/badge/Inference-ONNX-blueviolet)
 ![DirectML](https://img.shields.io/badge/Acceleration-DirectML-green)
+![CUDA](https://img.shields.io/badge/Acceleration-CUDA-76B900)
 ![Slint License](https://img.shields.io/badge/Slint%20License-Royalty--free%20%7C%20GPLv3%20%7C%20Commercial-blue)
 [![Made with Slint](https://img.shields.io/badge/Made%20with-Slint-blueviolet)](https://slint.dev)
 
@@ -15,8 +16,8 @@ For the optional CUDA build, see [Kandinsky ImageSR 2.0 on RTX 5090](#kandinsky-
 
 ## ✨ Key Features
 
-- **⚡ GPU Acceleration** — Run ONNX models with DirectML or use the optional CUDA build for Kandinsky ImageSR 2.0.
-- **🧩 Intelligent Tiling System**: Automatically splits large images (e.g., Ultra-HD wallpapers) into smaller tiles to prevent GPU Out-of-Memory (OOM) errors. Seamlessly reassembles tiles with zero artifacts.
+- **⚡ GPU Acceleration** — The app automatically uses DirectML for ONNX models and CUDA for Kandinsky ImageSR 2.0.
+- **🧩 ONNX tiling** — Each tile uses up to 32 pixels of surrounding context. The app reflects edges to reach multiples of 32 and blends across a 32-pixel band at each seam. It writes tiles directly into an RGB8 image to reduce CPU memory use. Seam visibility can vary by model.
 - **🚀 Ultra-Fast File Saving**: Custom optimized PNG encoder implementation that significantly reduces CPU time during final image saving, especially for high-resolution 4x outputs.
 - **🖼️ Batch Processing & Drag-n-Drop**: Easily drag and drop multiple images or folders directly onto the app window for sequential processing.
 - **🎨 Modern & Responsive UI**: Built with the **Slint** framework for a sleek, lightweight, and native Windows experience.
@@ -26,12 +27,12 @@ For the optional CUDA build, see [Kandinsky ImageSR 2.0 on RTX 5090](#kandinsky-
 
 ## 🛠️ Requirements
 
-Both builds run on Windows 10 or 11. Choose a backend based on your GPU and model files.
+The app runs on Windows 10 or 11. GPU and model file requirements depend on the selected model.
 
 | Backend | GPU | Model files |
 | --- | --- | --- |
 | ONNX Runtime / DirectML | NVIDIA, AMD or Intel with DirectX 12 and DirectML support | One `.onnx` file per model |
-| Kandinsky / CUDA (optional) | NVIDIA GeForce RTX 5090 | `kandinsky_image_sr_2.0_fp8.safetensors` and `ae.safetensors` |
+| Kandinsky / CUDA | NVIDIA GPUs with [compute capability 12.0](https://developer.nvidia.com/cuda/gpus), including the GeForce RTX 50 series | `kandinsky_image_sr_2.0_fp8.safetensors` and `ae.safetensors` |
 
 ---
 
@@ -99,25 +100,37 @@ Real
 3.  Choose the **Output Scale** (e.g., x4).
 4.  **Drag and Drop** your images or folders onto the window or use the file picker.
 5.  Check the progress bar and wait for the "Processing completed!" message.
-6.  **Output**: Upscaled images are saved in the original folder or the selected output folder with `_upscaled` appended to the filename and stored in **PNG** format.
+6.  **Output** — The app saves `name_upscaled.png` in the original or selected output folder. If the name is taken, it tries `name_upscaled_2.png`, `name_upscaled_3.png`, and so on. The preview is limited to 1024 pixels on its longer side. This limit only applies to the preview.
 
 ### 3. Build from source
-Run the default ONNX build in release mode with the following command.
+The following command builds and runs the GUI. ONNX works out of the box. Kandinsky requires a matching `kandinsky_backend.dll` and LibTorch.
+
 ```bash
 cargo run --release
 ```
 
-To include Kandinsky alongside ONNX, follow the CUDA build instructions below.
+To embed the Kandinsky backend in the same executable, follow the [build instructions below](#build-requirements).
 
 ---
 
-## Kandinsky ImageSR 2.0 on RTX 5090
+<a id="kandinsky-imagesr-20-on-rtx-5090"></a>
 
-The optional `kandinsky` feature adds a CUDA backend to the Windows GUI and
-builds a console program. Both use Rust, LibTorch C++/ATen and native CUDA
+## Kandinsky ImageSR 2.0
+
+The current CUDA build targets `sm_120` and has been tested on the GeForce RTX 5090.
+Other GPUs with the same compute capability, such as the RTX 5080 and RTX 5070,
+are expected to work if they have enough free VRAM for the selected image size.
+The RTX 40 series and earlier cannot run these CUDA kernels. You can still use
+ONNX models with DirectML on those GPUs.
+
+To use Kandinsky in the GUI, [install LibTorch](#install-libtorch-in-the-app),
+[download both models](#download-kandinsky-models), and select the FP8 checkpoint
+from the **Model** dropdown. You can switch back to an ONNX model at any time.
+
+For source builds, the `kandinsky` feature embeds the CUDA backend in the GUI
+and builds a console program. Both use Rust, LibTorch C++/ATen and native CUDA
 kernels. There is no Python process, Python runtime, ComfyUI server, Triton or
-SageAttention dependency. The original ONNX build remains available with
-`cargo build --release`.
+SageAttention dependency.
 
 ### Build requirements
 

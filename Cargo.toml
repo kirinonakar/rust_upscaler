@@ -10,7 +10,6 @@ slint = { version = "1.15.1", features = ["raw-window-handle-06"] }
 image = { version = "0.25.1" }
 rfd = "0.14.1"
 anyhow = "1.0.86"
-candle-core = "0.8.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole"] }
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
