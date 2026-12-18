@@ -9,8 +9,17 @@ use std::{
 pub const NAME: &str = "kandinsky_image_sr_2.0_fp8.safetensors";
 const SIZE: usize = 1024;
 
+#[repr(C)]
+struct Tile {
+    width: i64,
+    height: i64,
+    x: i64,
+    y: i64,
+    flush: i64,
+}
+
 extern "C" {
-    fn sr_new(err: *mut c_char, m: *mut *mut c_void) -> i32;
+    fn sr_new(err: *mut c_char, m: *mut *mut c_void, bf16: i32, windows: *const f32) -> i32;
     fn sr_free(m: *mut c_void);
     fn sr_load(
         err: *mut c_char,
@@ -21,7 +30,14 @@ extern "C" {
         shape: *const i64,
         rank: usize,
     ) -> i32;
-    fn sr_run(err: *mut c_char, m: *mut c_void, src: *const u8, dst: *mut u8, factor: i32) -> i32;
+    fn sr_run(
+        err: *mut c_char,
+        m: *mut c_void,
+        src: *const u8,
+        dst: *mut u8,
+        factor: i32,
+        tile: *const Tile,
+    ) -> i32;
 }
 
 fn checked(f: impl FnOnce(*mut c_char) -> i32) -> Result<()> {
@@ -73,7 +89,11 @@ impl Model {
             .with_context(|| format!("Missing {NAME} or ae.safetensors in {}", folder.display()))?;
 
         let mut ptr = std::ptr::null_mut();
-        checked(|e| unsafe { sr_new(e, &mut ptr) })?;
+        let bf16 = std::env::var("KANDINSKY_BF16").as_deref() == Ok("1");
+        let windows: Vec<_> = (0..4)
+            .flat_map(|edge| (0..SIZE).map(move |i| window(i, edge & 1 != 0, edge & 2 != 0)))
+            .collect();
+        checked(|e| unsafe { sr_new(e, &mut ptr, bf16.into(), windows.as_ptr()) })?;
         let model = Self(ptr);
         model.load(&dit)?;
         model.load(&vae)?;
@@ -127,11 +147,11 @@ impl Model {
         let xs = positions(w, tile);
         let ys = positions(h, tile);
         let total = xs.len() * ys.len();
-        let mut accum = Vec::new();
-        accum.try_reserve_exact(ow * oh)?;
-        accum.resize(ow * oh, [0f32; 4]);
+        let len = (ow * oh).checked_mul(3).context("Output too large")?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(len)?;
+        output.resize(len, 0u8);
         let mut input = vec![0; tile * tile * 3];
-        let mut output = vec![0; SIZE * SIZE * 3];
         for (j, &y) in ys.iter().enumerate() {
             for (i, &x) in xs.iter().enumerate() {
                 for (k, pixel) in input.chunks_exact_mut(3).enumerate() {
@@ -139,40 +159,35 @@ impl Model {
                     let py = (y + k / tile).min(h - 1);
                     pixel.copy_from_slice(&img.get_pixel(px as u32, py as u32).0);
                 }
+                // After the last column, no later tile touches rows before the next y.
+                let flush = if i + 1 == xs.len() {
+                    (ys.get(j + 1).copied().unwrap_or(h) - y) * factor
+                } else {
+                    0
+                };
+                let region = Tile {
+                    width: ow as i64,
+                    height: oh as i64,
+                    x: (x * factor) as i64,
+                    y: (y * factor) as i64,
+                    flush: flush as i64,
+                };
+                let start = y * factor * ow * 3;
+                let rows = &mut output[start..start + flush * ow * 3];
                 checked(|e| unsafe {
                     sr_run(
                         e,
                         self.0,
                         input.as_ptr(),
-                        output.as_mut_ptr(),
+                        rows.as_mut_ptr(),
                         factor as i32,
+                        &region,
                     )
                 })?;
-                let wx: Vec<_> = (0..SIZE)
-                    .map(|u| window(u, i == 0, i + 1 == xs.len()))
-                    .collect();
-                for v in 0..SIZE.min(oh - y * factor) {
-                    let wy = window(v, j == 0, j + 1 == ys.len());
-                    let start = (y * factor + v) * ow + x * factor;
-                    for u in 0..SIZE.min(ow - x * factor) {
-                        let weight = wx[u] * wy;
-                        let a = &mut accum[start + u];
-                        for c in 0..3 {
-                            a[c] += weight * output[(v * SIZE + u) * 3 + c] as f32;
-                        }
-                        a[3] += weight;
-                    }
-                }
                 progress(j * xs.len() + i + 1, total);
             }
         }
-        let mut result = RgbImage::new(ow as u32, oh as u32);
-        for (p, a) in result.pixels_mut().zip(accum) {
-            for c in 0..3 {
-                p[c] = (a[c] / a[3]).round() as u8;
-            }
-        }
-        Ok(result)
+        RgbImage::from_raw(ow as u32, oh as u32, output).context("Invalid output dimensions")
     }
 }
 
@@ -184,7 +199,20 @@ mod tests {
     fn coverage_including_short_and_almost_coincident_edges() {
         for factor in [2, 4] {
             let tile = SIZE / factor;
-            for n in [1, tile - 1, tile, tile + 1, tile * 7 / 4 + 1, 1201] {
+            let step = tile * 3 / 4;
+            assert_eq!(positions(tile + step, tile), [0, step]);
+            assert_eq!(positions(tile + 2 * step, tile), [0, step, 2 * step]);
+            for n in [
+                1,
+                tile - 1,
+                tile,
+                tile + 1,
+                tile + step - 1,
+                tile + step,
+                tile + step + 1,
+                tile + 2 * step,
+                1201,
+            ] {
                 let starts = positions(n, tile);
                 assert_eq!(starts[0], 0);
                 assert_eq!(*starts.last().unwrap(), n.saturating_sub(tile));
@@ -229,6 +257,16 @@ mod tests {
             let sample = |x, y| output.get_pixel(x * f as u32, y * f as u32).0;
             assert!(sample(240, 90)[0] > sample(20, 90)[0].saturating_add(120));
             assert!(sample(120, 155)[1] > sample(120, 20)[1].saturating_add(70));
+        }
+        // Three vertical tiles at 0, 192 and 193 exercise a four-row flush,
+        // strip wraparound, and reuse after the previous horizontal image.
+        let tall = RgbImage::from_fn(97, 449, |_, y| image::Rgb([80, (y * 255 / 448) as u8, 160]));
+        let output = model.upscale(&tall, 4, |_, _| {})?;
+        assert_eq!(output.dimensions(), (388, 1796));
+        for y in [20, 767, 768, 771, 772, 1023, 1024, 1775] {
+            let [r, g, b] = output.get_pixel(190, y).0;
+            assert!(b > r.saturating_add(30), "row {y}");
+            assert!(g.abs_diff((y * 255 / 1796) as u8) < 40, "row {y}");
         }
         Ok(())
     }

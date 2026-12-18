@@ -192,12 +192,17 @@ The GUI uses 4× followed by Lanczos resizing for 3×. Megapixel targets use
 Images are converted to 8-bit RGB. A batch shares one GPU model instance.
 
 The fast path dynamically quantizes activations for FP8 scaled matrix
-multiplication, reuses Q/K/V input quantization and uses ATen SDPA. Custom
+multiplication, reuses the packed activation and scale buffers across
+layers, and shares one quantization across Q/K/V. Attention uses ATen SDPA. Custom
 CUDA kernels fuse residual updates with adaptive layer normalization and
-RMS normalization with rotary embeddings. The VAE runs in BF16. To retain
+RMS normalization with rotary embeddings. The VAE runs in BF16 and uses
+a tiled transpose between convolution and group normalization. Overlapping
+tiles are blended on the GPU in FP32 before rounding to RGB8. The rolling
+buffer uses up to 16 MiB per 1024 pixels of output width. To retain
 BF16 activations in the transformer too, set `KANDINSKY_BF16=1` before
-launch. This expands the FP8 weights once and uses more VRAM. Unset the
-variable to restore FP8. Floating-point results can differ from ComfyUI.
+launch. This expands the FP8 weights once and uses more VRAM. Only the
+exact value `1` enables this mode. Set `0` or unset the variable to restore
+FP8. Floating-point results can differ from ComfyUI.
 
 To run the GPU smoke test, set `KANDINSKY_MODELS`, add `%LIBTORCH%\lib` to
 PATH and use the same MSVC developer shell as for the build.

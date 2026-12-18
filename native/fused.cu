@@ -3,6 +3,28 @@
 using B = __nv_bfloat16;
 
 // All launches share ATen's default stream on the inference thread.
+// Both dimensions are multiples of 32. Padding offsets successive rows
+// by one shared memory bank when a warp reads a column.
+__global__ void transpose_tiles(const unsigned short *src, unsigned short *dst, int rows, int cols)
+{
+    __shared__ unsigned short tile[32][34];
+    int x = threadIdx.x, y = threadIdx.y;
+    int col = blockIdx.x % (cols / 32) * 32, row = blockIdx.x / (cols / 32) * 32;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8)
+        tile[y + j][x] = src[(row + y + j) * cols + col + x];
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 32; j += 8)
+        dst[(col + y + j) * rows + row + x] = tile[x][y + j];
+}
+
+extern "C" int transpose_bf16(void *src, void *dst, int rows, int cols)
+{
+    transpose_tiles<<<rows * cols / 1024, dim3(32, 8)>>>((const unsigned short *)src, (unsigned short *)dst, rows, cols);
+    return cudaGetLastError();
+}
+
 __device__ float sumWarp(float x)
 {
     for (int d = 16; d; d /= 2)

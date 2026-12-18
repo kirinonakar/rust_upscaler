@@ -14,6 +14,7 @@ __declspec(dllimport) int warp_size();
 extern "C" int ada(void *, void *, void *, void *, void *, void *);
 extern "C" int rms(void *, void *, void *);
 extern "C" int quant(void *, void *, void *, int);
+extern "C" int transpose_bf16(void *, void *, int, int);
 
 static void check(int err)
 {
@@ -33,6 +34,11 @@ static Tensor rope_table()
     return f.cuda();
 }
 
+struct Tile
+{
+    int64_t width, height, x, y, flush;
+};
+
 struct Model
 {
     std::unordered_map<string, Tensor> data;
@@ -44,12 +50,14 @@ struct Model
         TORCH_CHECK(it != data.end(), "Missing tensor ", key);
         return it->second;
     }
-    bool full_precision = std::getenv("KANDINSKY_BF16") != nullptr;
-    struct Activation
-    {
-        Tensor a, scale;
-    };
-    Tensor linear(const Tensor &x, string p, Activation *shared = nullptr)
+    Model(bool bf16, float *weights) : full_precision(bf16),
+        windows(at::from_blob(weights, {4, 1024}, at::kFloat).cuda()) {}
+    const bool full_precision;
+    Tensor windows, accum;
+    // Quantization and GEMMs are ordered on the same inference stream.
+    // resize_ retains storage when switching between attention and FFN sizes.
+    Tensor packed, scale;
+    Tensor linear(const Tensor &x, string p, bool *qkv_ready = nullptr)
     {
         auto w = get(p + ".weight");
         auto it = data.find(p + ".bias");
@@ -63,26 +71,47 @@ struct Model
             data[p + ".weight"] = dense;
             return at::linear(x, dense, b);
         }
-        Activation local;
-        auto &[a, scale] = shared ? *shared : local;
-        if (!a.defined())
+        if (!qkv_ready || !*qkv_ready)
         {
             TORCH_CHECK(x.is_contiguous() && x.scalar_type() == BF && x.numel() % 256 == 0 && x.numel() <= INT_MAX);
-            scale = at::empty({}, x.options().dtype(at::kFloat));
-            a = at::empty_like(x, FP8);
-            check(quant(x.data_ptr(), a.data_ptr(), scale.data_ptr(), int(x.numel())));
+            if (!scale.defined())
+                scale = at::empty({}, x.options().dtype(at::kFloat));
+            if (!packed.defined())
+                packed = at::empty_like(x, FP8);
+            else
+                packed.resize_(x.sizes());
+            check(quant(x.data_ptr(), packed.data_ptr(), scale.data_ptr(), int(x.numel())));
+            if (qkv_ready)
+                *qkv_ready = true;
         }
-        return at::_scaled_mm(a, w.t(), scale, get(p + ".weight_scale"),
+        return at::_scaled_mm(packed, w.t(), scale, get(p + ".weight_scale"),
                               b.defined() ? std::make_optional(b) : std::nullopt, std::nullopt, BF, true);
+    }
+    // VAE convolutions use NHWC, while CUDA group_norm uses NCHW.
+    static Tensor layout(Tensor x, at::MemoryFormat format)
+    {
+        if (x.is_contiguous(format))
+            return x;
+        bool nhwc = format == at::MemoryFormat::ChannelsLast;
+        auto source = nhwc ? at::MemoryFormat::Contiguous : at::MemoryFormat::ChannelsLast;
+        if (x.dim() != 4 || x.size(0) != 1 || x.scalar_type() != BF || !x.is_contiguous(source)
+            || x.numel() > INT_MAX || x.size(1) % 32 || (x.size(2) * x.size(3)) % 32)
+            return x.contiguous(format);
+        int c = int(x.size(1)), hw = int(x.size(2) * x.size(3));
+        auto y = at::empty(x.sizes(), x.options(), format);
+        check(transpose_bf16(x.data_ptr(), y.data_ptr(), nhwc ? c : hw, nhwc ? hw : c));
+        return y;
     }
     Tensor conv(Tensor x, string p, int stride = 1)
     {
+        x = layout(x, at::MemoryFormat::ChannelsLast);
         auto w = get(p + ".weight");
         int pad = stride == 1 ? w.size(2) / 2 : 0;
         return at::conv2d(x, w, get(p + ".bias"), {stride, stride}, {pad, pad});
     }
     Tensor norm(Tensor x, string p)
     {
+        x = layout(x, at::MemoryFormat::Contiguous);
         return at::group_norm(x, 32, get(p + ".weight"), get(p + ".bias"), 1e-6);
     }
     Tensor res(Tensor x, string p)
@@ -151,7 +180,7 @@ struct Model
             auto m = get(p + ".visual_modulation.table").select(0, row).view({9, 2560});
             modulate(m);
             string a = p + ".self_attention.";
-            Activation shared;
+            bool shared = false;
             auto project = [&](string key) {
                 auto t = linear(y, a + "to_" + key, &shared);
                 TORCH_CHECK(t.is_contiguous() && t.sizes() == x.sizes() && t.scalar_type() == BF);
@@ -175,7 +204,51 @@ struct Model
         return (z - v.to(at::kFloat) * (factor == 2 ? 0.15 : 0.244)) / 0.3611;
     }
 
-    void run(const uint8_t *src, uint8_t *dst, int factor)
+    void blend(Tensor rgb, uint8_t *dst, const Tile &t)
+    {
+        constexpr int64_t size = 1024;
+        auto w = std::min(size, t.width - t.x), h = std::min(size, t.height - t.y);
+        TORCH_CHECK(w > 0 && h > 0 && t.flush >= 0 && t.flush <= h);
+        auto write = [&](Tensor pixels, int64_t offset) {
+            auto bytes = pixels.round_().to(at::kByte).contiguous();
+            at::from_blob(dst + offset * t.width * 3, bytes.sizes(), at::kByte).copy_(bytes);
+        };
+        rgb = rgb.squeeze(0).narrow(0, 0, h).narrow(1, 0, w);
+        rgb.add_(1).mul_(127.5).clamp_(0, 255);
+        if (t.x == 0 && t.y == 0)
+        {
+            accum = Tensor();
+            if (w == t.width && h == t.height)
+                return write(rgb, 0);
+            accum = at::zeros({h, t.width, 4}, rgb.options());
+        }
+        auto wx = windows[(t.x == 0) + 2 * (t.x + w == t.width)].narrow(0, 0, w);
+        auto wy = windows[(t.y == 0) + 2 * (t.y + h == t.height)].narrow(0, 0, h);
+        auto weights = (wy.unsqueeze(1) * wx).unsqueeze(2);
+        // A circular strip bounds FP32 storage to one tile height. Split at
+        // wraparound and recycle only rows that no future tile can touch.
+        for (int64_t v = 0; v < h;)
+        {
+            auto row = (t.y + v) % size;
+            auto count = std::min(h - v, size - row);
+            auto strip = accum.narrow(0, row, count);
+            auto pixels = strip.narrow(1, t.x, w);
+            auto weight = weights.narrow(0, v, count);
+            pixels.narrow(2, 0, 3).addcmul_(rgb.narrow(0, v, count), weight);
+            pixels.narrow(2, 3, 1).add_(weight);
+            if (v < t.flush)
+            {
+                auto ready = strip.narrow(0, 0, std::min(count, t.flush - v));
+                write(ready.narrow(2, 0, 3) / ready.narrow(2, 3, 1), v);
+                ready.zero_();
+            }
+            v += count;
+        }
+        if (t.y + t.flush == t.height)
+            accum = Tensor();
+    }
+
+    void run(const uint8_t *src, uint8_t *dst, int factor, const Tile &tile)
     {
         int n = 1024 / factor;
         auto x = at::from_blob((void *)src, {1, n, n, 3}, at::kByte).cuda().permute({0, 3, 1, 2});
@@ -186,7 +259,7 @@ struct Model
         auto corrected = dit(z, factor).to(BF).contiguous(at::MemoryFormat::ChannelsLast);
         auto rgb = vae(corrected, false).permute({0, 2, 3, 1}).to(at::kFloat);
         TORCH_CHECK(at::isfinite(rgb).all().item<bool>(), "Non-finite decoder output");
-        at::from_blob(dst, {1, 1024, 1024, 3}, at::kByte).copy_(((rgb + 1) * 127.5).round_().clamp_(0, 255));
+        blend(rgb, dst, tile);
     }
 };
 
@@ -204,11 +277,11 @@ template <class F> int guarded(char *err, F f)
         return 1;
     }
 }
-extern "C" int sr_new(char *err, Model **m)
+extern "C" int sr_new(char *err, Model **m, int bf16, float *windows)
 {
     return guarded(err, [&] {
         TORCH_CHECK(at::cuda::warp_size() == 32);
-        *m = new Model();
+        *m = new Model(bf16 != 0, windows);
     });
 }
 extern "C" void sr_free(Model *m)
@@ -227,7 +300,7 @@ extern "C" int sr_load(char *err, Model *m, const char *key, void *bytes, int dt
         TORCH_CHECK(m->data.emplace(key, t).second, "Duplicate tensor ", key);
     });
 }
-extern "C" int sr_run(char *err, Model *m, const uint8_t *src, uint8_t *dst, int factor)
+extern "C" int sr_run(char *err, Model *m, const uint8_t *src, uint8_t *dst, int factor, const Tile *tile)
 {
-    return guarded(err, [&] { m->run(src, dst, factor); });
+    return guarded(err, [&] { m->run(src, dst, factor, *tile); });
 }
