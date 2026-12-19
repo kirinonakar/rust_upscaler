@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
     let mut model = kandinsky::Model::open(&folder)?;
     eprintln!("Load {:?}", start.elapsed());
     let mut last = std::time::Instant::now();
-    let output = model.upscale(&image, factor, |i, n| {
+    let output = model.upscale(&image, factor, || Ok(()), |i, n| {
         eprintln!("Tile {i}/{n} {:?}", last.elapsed());
         last = std::time::Instant::now();
     })?;

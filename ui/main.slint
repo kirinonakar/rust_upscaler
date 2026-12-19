@@ -22,6 +22,9 @@ export component MainWindow inherits Window {
     title: "Image Upscaler";
     icon: @image-url("../app.ico");
 
+    callback stop();
+    in property <bool> converting;
+    in property <bool> stopping;
     callback files_dropped(string);
     callback open-repository(string);
     in property <string> status_text: "Drag and Drop Image here or Select File";
@@ -292,7 +295,28 @@ export component MainWindow inherits Window {
             }
         }
 
-        Button {
+        if root.converting : Rectangle {
+            height: 45px;
+            border-radius: 5px;
+            background: root.stopping ? #963737 : stop-area.pressed ? #971b1b :
+                        stop-area.has-hover ? #db2525 : #c51e1e;
+            accessible-role: button;
+            accessible-label: stop-label.text;
+            accessible-action-default => { root.stop(); }
+            stop-label := Text {
+                text: root.stopping ? "Stopping..." : "Stop";
+                color: white;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            stop-area := TouchArea {
+                enabled: !root.stopping;
+                mouse-cursor: pointer;
+                clicked => { root.stop(); }
+            }
+        }
+        if !root.converting : Button {
             text: "Select Image & Process";
             primary: true;
             height: 45px;

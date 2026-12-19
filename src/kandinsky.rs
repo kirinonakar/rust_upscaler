@@ -143,8 +143,10 @@ impl Model {
         &mut self,
         img: &RgbImage,
         factor: usize,
+        check: impl Fn() -> Result<()>,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<RgbImage> {
+        check()?;
         ensure!(matches!(factor, 2 | 4));
         let (w, h) = (img.width() as usize, img.height() as usize);
         ensure!(w > 0 && h > 0);
@@ -181,6 +183,7 @@ impl Model {
                 };
                 let start = y * factor * ow * 3;
                 let rows = &mut output[start..start + flush * ow * 3];
+                check()?;
                 checked(|e| unsafe {
                     (self.1.sr_run)(
                         e,
@@ -251,7 +254,7 @@ mod tests {
         });
         for f in [2, 4] {
             let mut tiles = vec![];
-            let output = model.upscale(&input, f, |i, n| tiles.push((i, n)))?;
+            let output = model.upscale(&input, f, || Ok(()), |i, n| tiles.push((i, n)))?;
             assert_eq!(output.dimensions(), (271 * f as u32, 179 * f as u32));
             assert_eq!(
                 tiles,
@@ -268,7 +271,7 @@ mod tests {
         // Three vertical tiles at 0, 192 and 193 exercise a four-row flush,
         // strip wraparound, and reuse after the previous horizontal image.
         let tall = RgbImage::from_fn(97, 449, |_, y| image::Rgb([80, (y * 255 / 448) as u8, 160]));
-        let output = model.upscale(&tall, 4, |_, _| {})?;
+        let output = model.upscale(&tall, 4, || Ok(()), |_, _| {})?;
         assert_eq!(output.dimensions(), (388, 1796));
         for y in [20, 767, 768, 771, 772, 1023, 1024, 1775] {
             let [r, g, b] = output.get_pixel(190, y).0;

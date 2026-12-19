@@ -112,6 +112,7 @@ pub fn upscale(
     img: &RgbImage,
     session: &mut Session,
     size: usize,
+    check: impl Fn() -> Result<()>,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<RgbImage> {
     ensure!(
@@ -135,6 +136,7 @@ pub fn upscale(
     for top in (0..h).step_by(size) {
         let y = Axis::new(top, h, size);
         for left in (0..w).step_by(size) {
+            check()?;
             let x = Axis::new(left, w, size);
             let plane = x.padded * y.padded;
             let mut data = vec![0f32; 3 * plane];
@@ -162,7 +164,9 @@ pub fn upscale(
                 };
                 feed.push((name.as_str(), value));
             }
+            check()?;
             let outputs = session.run(feed)?;
+            check()?;
             let (_, output) = outputs
                 .iter()
                 .next()
@@ -216,6 +220,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stop_after_first_tile() -> Result<()> {
+        let mut session =
+            Session::builder()?.commit_from_memory(include_bytes!("../tests/fixtures/nearest4x.onnx"))?;
+        let stop = crate::StopFlag::default();
+        let mut done = 0;
+        let result = upscale(&RgbImage::new(513, 10), &mut session, 256, || stop.check(), |i, _| {
+            done = i;
+            stop.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Stopped");
+        assert_eq!(done, 1);
+        Ok(())
+    }
+
+    #[test]
     fn nearest_4x_preserves_every_pixel_across_tiles() -> Result<()> {
         // Opset 13 Resize, asymmetric coordinates, nearest floor, scales [1,1,4,4].
         let mut builder = Session::builder()?;
@@ -236,7 +255,7 @@ mod tests {
             let input =
                 RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, (x ^ y) as u8]));
             let mut last = (0, 0);
-            let out = upscale(&input, &mut session, size, |i, n| last = (i, n))?;
+            let out = upscale(&input, &mut session, size, || Ok(()), |i, n| last = (i, n))?;
             let count = (w as usize).div_ceil(size) * (h as usize).div_ceil(size);
             assert_eq!(last, (count, count));
             assert_eq!(out.dimensions(), (w * 4, h * 4));

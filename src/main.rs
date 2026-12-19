@@ -6,7 +6,17 @@ mod onnx;
 use image::{DynamicImage, GenericImageView};
 use image::codecs::png::{PngEncoder, CompressionType, FilterType};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
+
+#[derive(Default)]
+struct StopFlag(AtomicBool);
+
+impl StopFlag {
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.0.load(Ordering::Relaxed), "Stopped");
+        Ok(())
+    }
+}
 mod model_folder;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -169,6 +179,20 @@ fn main() -> Result<()> {
             }
         }
     });
+    let stop = Arc::new(StopFlag::default());
+    ui.on_stop({
+        let ui_weak = ui_weak.clone();
+        let stop = stop.clone();
+        move || {
+            let ui = ui_weak.unwrap();
+            if ui.get_converting() && !ui.get_stopping() {
+                stop.0.store(true, Ordering::Relaxed);
+                ui.set_stopping(true);
+                ui.set_status_text("Stopping...".into());
+            }
+        }
+    });
+
     // 2. Handle files dropped
     ui.on_files_dropped({
         let ui_weak = ui_weak.clone();
@@ -210,6 +234,9 @@ fn main() -> Result<()> {
 
             if paths.is_empty() { return; }
 
+            let stop = stop.clone();
+            stop.0.store(false, Ordering::Relaxed);
+            ui.set_converting(true);
             timing::start(&ui, "Loading model...");
 
             let ui_thread = ui_weak.clone();
@@ -217,6 +244,7 @@ fn main() -> Result<()> {
                 println!("Initializing processing thread...");
 
                 let session_res: Result<Backend> = (|| {
+                    stop.check()?;
                     if model_name == kandinsky::NAME {
                         update_status(&ui_thread, "Loading Kandinsky FP8 + AE on CUDA...".into(), 0.0);
                         return kandinsky::Model::open(&folder).map(Backend::Cuda);
@@ -252,11 +280,12 @@ fn main() -> Result<()> {
                 let total = paths.len();
 
                 for (i, p) in paths.iter().enumerate() {
+                    if stop.check().is_err() { break; }
                     let filename = p.file_name().unwrap_or_default().to_string_lossy();
                     let status = format!("Processing {} ({} / {}) - Inference start...", filename, i + 1, total);
                     update_status(&ui_thread, status.clone(), i as f32 / total as f32);
 
-                    match process_image(p, &mut model, &scale_setting, &tile_setting, &output_folder_setting, &ui_thread, i, total) {
+                    match process_image(p, &mut model, &scale_setting, &tile_setting, &output_folder_setting, &ui_thread, i, total, &stop) {
                         Ok(preview) => {
                             let done_msg = format!("Finished processing {}!", filename);
                             update_status(&ui_thread, done_msg.clone(), (i + 1) as f32 / total as f32);
@@ -266,6 +295,7 @@ fn main() -> Result<()> {
                             });
                         }
                         Err(e) => {
+                            if stop.check().is_err() { break; }
                             failed = true;
                             let err_msg = format!("Process Error: {}", e);
                             update_status(&ui_thread, err_msg, i as f32 / total as f32);
@@ -273,7 +303,8 @@ fn main() -> Result<()> {
                     }
                 }
 
-                if !failed { update_status(&ui_thread, "Processing completed!".into(), 1.0); }
+                drop(model);
+                if !failed && stop.check().is_ok() { update_status(&ui_thread, "Processing completed!".into(), 1.0); }
                 finalize(&ui_thread);
             });
         }
@@ -332,7 +363,8 @@ fn process_image(
     output_folder_setting: &str,
     ui_thread: &slint::Weak<MainWindow>,
     file_idx: usize,
-    total_files: usize
+    total_files: usize,
+    stop: &StopFlag,
 ) -> Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
     let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     let start_msg = format!("[Process] Loading image: {:?}", path);
@@ -341,6 +373,7 @@ fn process_image(
         .with_guessed_format()?
         .decode()?;
     let (w, h) = img.dimensions();
+    stop.check()?;
     let img_rgb = img.into_rgb8();
 
     let mut out_img = match backend {
@@ -353,7 +386,7 @@ fn process_image(
                     if mp * 1_000_000 <= 4 * w as u64 * h as u64 { 2 } else { 4 }
                 }
             };
-            let result = model.upscale(&img_rgb, factor, |i, n| {
+            let result = model.upscale(&img_rgb, factor, || stop.check(), |i, n| {
                 update_status(ui_thread, format!("Kandinsky {} - tile {}/{}", filename, i, n),
                     inference_progress(file_idx, total_files, i, n));
             })?;
@@ -362,13 +395,14 @@ fn process_image(
         }
         Backend::DirectML(model) => {
             let size = if tile_setting.contains("256") { 256 } else { 512 };
-            DynamicImage::ImageRgb8(onnx::upscale(&img_rgb, model, size, |i, n| {
+            DynamicImage::ImageRgb8(onnx::upscale(&img_rgb, model, size, || stop.check(), |i, n| {
                 update_status(ui_thread, format!("Processing {filename} - Tile {i}/{n}"),
                     inference_progress(file_idx, total_files, i, n));
             })?)
         }
     };
     drop(img_rgb);
+    stop.check()?;
     update_status(ui_thread, format!("Saving {filename}..."),
         inference_progress(file_idx, total_files, 1, 1));
     let start_save = std::time::Instant::now();
@@ -392,7 +426,8 @@ fn process_image(
         out_img = out_img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
     }
 
-    let out_path = save_output(&out_img, path, output_folder_setting)?;
+    stop.check()?;
+    let out_path = save_output(&out_img, path, output_folder_setting, stop)?;
     println!("[Process] Saved {out_path:?} in {:?}", start_save.elapsed());
     Ok(preview(&out_img))
 }
@@ -408,7 +443,7 @@ fn preview(img: &DynamicImage) -> slint::SharedPixelBuffer<slint::Rgb8Pixel> {
     slint::SharedPixelBuffer::clone_from_slice(source.as_bytes(), source.width(), source.height())
 }
 
-fn save_output(img: &DynamicImage, input: &Path, folder: &str) -> Result<PathBuf> {
+fn save_output(img: &DynamicImage, input: &Path, folder: &str, stop: &StopFlag) -> Result<PathBuf> {
     let dir = if folder.is_empty() {
         input.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
     } else {
@@ -426,6 +461,7 @@ fn save_output(img: &DynamicImage, input: &Path, folder: &str) -> Result<PathBuf
     // Publish only complete files, even if another worker chooses the same name.
     let mut index = 1u64;
     loop {
+        stop.check()?;
         let suffix = if index == 1 { String::new() } else { format!("_{index}") };
         let dest = dir.join(format!("{stem}_upscaled{suffix}.png"));
         match temp.persist_noclobber(&dest) {
@@ -451,6 +487,7 @@ fn update_status(ui_weak: &slint::Weak<MainWindow>, text: String, progress: f32)
         let ui_weak = ui_weak.clone();
         move || {
             if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_stopping() { return; }
                 ui.set_status_text(text.into());
                 ui.set_progress(progress);
                 ui.invoke_refresh_time();
@@ -464,6 +501,11 @@ fn finalize(ui_weak: &slint::Weak<MainWindow>) {
         let ui_weak = ui_weak.clone();
         move || {
             if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_stopping() {
+                    ui.set_status_text("Stopped".into());
+                    ui.set_stopping(false);
+                }
+                ui.set_converting(false);
                 ui.set_is_processing(false);
                 ui.invoke_refresh_time();
             }
@@ -483,11 +525,22 @@ mod output_tests {
         std::fs::write(&existing, b"existing")?;
         let img = DynamicImage::new_rgb8(3, 2);
         for (name, suffix) in [("one/a.jpg", 2), ("two/a.png", 3)] {
-            let path = save_output(&img, Path::new(name), folder)?;
+            let path = save_output(&img, Path::new(name), folder, &StopFlag::default())?;
             assert_eq!(path, dir.path().join(format!("a_upscaled_{suffix}.png")));
             assert_eq!(image::open(path)?.dimensions(), (3, 2));
         }
         assert_eq!(std::fs::read(existing)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_save_discards_temporary_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stop = StopFlag(AtomicBool::new(true));
+        let img = DynamicImage::new_rgb8(3, 2);
+        let err = save_output(&img, Path::new("test.png"), dir.path().to_str().unwrap(), &stop).unwrap_err();
+        assert_eq!(err.to_string(), "Stopped");
+        assert_eq!(dir.path().read_dir()?.count(), 0);
         Ok(())
     }
 
